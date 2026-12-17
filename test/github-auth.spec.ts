@@ -1,5 +1,6 @@
 import 'reflect-metadata';
 import { afterEach, describe, it, mock } from 'node:test';
+import { scryptSync } from 'node:crypto';
 import * as assert from 'node:assert/strict';
 import { ConfigService } from '@nestjs/config';
 import {
@@ -12,6 +13,7 @@ import {
 import { Prisma, UserRole, VerificationStatus } from '@prisma/client';
 import { verifyGithubProof } from '../src/modules/auth/github-proof';
 import { GithubLoginDto } from '../src/modules/auth/dto/github-login.dto';
+import { GithubLinkDto } from '../src/modules/auth/dto/github-link.dto';
 import { AuthService } from '../src/modules/auth/auth.service';
 import { PrismaService } from '../src/infrastructure/database/prisma.service';
 import { IdentityService } from '../src/modules/identity/identity.service';
@@ -49,6 +51,7 @@ function sampleUser(overrides: Partial<OAuthUser> = {}): OAuthUser {
     name: 'Sample Athlete',
     phone: null,
     passwordHash: 'existing-password-hash',
+    githubSubject: null,
     role: UserRole.ATHLETE,
     isActive: true,
     isRecoveryBlocked: false,
@@ -63,20 +66,56 @@ function fixture(existing?: OAuthUser) {
   const users = new Map<string, OAuthUser>(existing ? [[existing.id, existing]] : []);
   const created: OAuthUser[] = [];
   const refreshes: unknown[] = [];
+  const updates: unknown[] = [];
   const database = {
     user: {
+      updateMany: async ({
+        where,
+        data,
+      }: {
+        where: Prisma.UserUpdateManyMutationInput & {
+          id: string;
+          email: string;
+          passwordHash: string;
+          role: UserRole;
+          OR: Array<{ githubSubject: string | null }>;
+        };
+        data: { githubSubject: string };
+      }): Promise<{ count: number }> => {
+        const user = users.get(where.id);
+        if (
+          !user ||
+          user.email !== where.email ||
+          user.passwordHash !== where.passwordHash ||
+          user.role !== where.role ||
+          !user.isActive ||
+          user.isRecoveryBlocked ||
+          !where.OR.some((entry) => entry.githubSubject === user.githubSubject)
+        )
+          return { count: 0 };
+        users.set(user.id, { ...user, ...data });
+        updates.push(data);
+        return { count: 1 };
+      },
       findUnique: async ({
         where,
       }: {
-        where: { id?: string; email?: string };
+        where: { id?: string; email?: string; githubSubject?: string };
       }): Promise<OAuthUser | null> =>
         where.id
           ? (users.get(where.id) ?? null)
-          : ([...users.values()].find((user) => user.email === where.email) ?? null),
+          : ([...users.values()].find((user) =>
+              where.githubSubject
+                ? user.githubSubject === where.githubSubject
+                : user.email === where.email,
+            ) ?? null),
       create: async ({
         data,
       }: {
-        data: Pick<OAuthUser, 'id' | 'email' | 'name' | 'role' | 'isActive' | 'passwordHash'>;
+        data: Pick<
+          OAuthUser,
+          'id' | 'email' | 'name' | 'role' | 'isActive' | 'passwordHash' | 'githubSubject'
+        >;
       }): Promise<OAuthUser> => {
         if (users.has(data.id))
           throw new Prisma.PrismaClientKnownRequestError('duplicate', {
@@ -96,12 +135,17 @@ function fixture(existing?: OAuthUser) {
       },
     },
   };
+  const transactionalDatabase = {
+    ...database,
+    $transaction: async <T>(operation: (tx: typeof database) => Promise<T>): Promise<T> =>
+      operation(database),
+  };
   const service = new AuthService(
-    database as unknown as PrismaService,
+    transactionalDatabase as unknown as PrismaService,
     {} as IdentityService,
     config,
   );
-  return { service, users, created, refreshes };
+  return { service, users, created, refreshes, updates, database };
 }
 afterEach(() => mock.restoreAll());
 
@@ -185,6 +229,74 @@ describe('GitHub proof verification and account boundaries', () => {
     await assert.rejects(f.service.githubLogin('proof'), ConflictException);
     assert.equal(f.created.length, 0);
     assert.equal(f.refreshes.length, 0);
+  });
+  const legacyId = '20000000-0000-4000-8000-000000000002';
+  const password = 'synthetic-existing-password';
+  const passwordHash = `synthetic-salt:${scryptSync(`${password}:synthetic-test-pepper-for-github-auth`, 'synthetic-salt', 64).toString('hex')}`;
+  const linkInput: GithubLinkDto = { identityAccessToken: 'proof', password, confirmLink: true };
+  it('requires both proofs and explicit consent, then preserves account, passport, role and password', async () => {
+    mock.method(globalThis, 'fetch', async () => responseFor(proofBody()));
+    const old = sampleUser({
+      id: legacyId,
+      role: UserRole.ORGANIZER,
+      passwordHash,
+      athleteProfile: { id: 'existing-passport' },
+      identityRecord: { status: VerificationStatus.VERIFIED },
+    });
+    const f = fixture(old);
+    await assert.rejects(f.service.githubLogin('proof'), ConflictException);
+    const linked = await f.service.linkGithub(linkInput);
+    const repeat = await f.service.githubLogin('proof');
+    assert.equal(linked.user.id, legacyId);
+    assert.equal(repeat.user.id, legacyId);
+    assert.equal(linked.user.role, UserRole.ORGANIZER);
+    assert.equal(linked.user.athleteProfileId, 'existing-passport');
+    assert.equal(linked.user.isVerified, true);
+    assert.equal(f.users.get(legacyId)?.passwordHash, passwordHash);
+    assert.equal(f.users.get(legacyId)?.githubSubject, subject);
+    assert.equal(f.created.length, 0);
+    assert.deepEqual(f.updates, [{ githubSubject: subject }]);
+  });
+  for (const [name, changes] of [
+    ['missing password', { passwordHash: null }],
+    ['unrecognized password hash', { passwordHash: 'not-a-valid-hash' }],
+    ['disabled account', { isActive: false }],
+    ['blocked recovery', { isRecoveryBlocked: true }],
+    ['privileged role', { role: UserRole.SUPER_ADMIN }],
+    ['revoked identity', { identityRecord: { status: VerificationStatus.REVOKED } }],
+    ['different bound GitHub identity', { githubSubject: '30000000-0000-4000-8000-000000000003' }],
+  ] satisfies ReadonlyArray<readonly [string, Partial<OAuthUser>]>) {
+    it(`does not link an account with ${name}`, async () => {
+      mock.method(globalThis, 'fetch', async () => responseFor(proofBody()));
+      const f = fixture(sampleUser(Object.assign({ id: legacyId, passwordHash }, changes)));
+      await assert.rejects(f.service.linkGithub(linkInput));
+      assert.equal(f.updates.length, 0);
+      assert.equal(f.refreshes.length, 0);
+    });
+  }
+  it('rejects a wrong password and missing consent without binding an identity', async () => {
+    mock.method(globalThis, 'fetch', async () => responseFor(proofBody()));
+    const f = fixture(sampleUser({ id: legacyId, passwordHash }));
+    await assert.rejects(
+      f.service.linkGithub({ ...linkInput, password: 'incorrect' }),
+      UnauthorizedException,
+    );
+    await assert.rejects(f.service.linkGithub({ ...linkInput, confirmLink: false }));
+    assert.equal(f.updates.length, 0);
+  });
+  it('will not bind a GitHub subject already belonging to another local account', async () => {
+    mock.method(globalThis, 'fetch', async () => responseFor(proofBody()));
+    const f = fixture(sampleUser({ id: legacyId, passwordHash }));
+    f.users.set(subject, sampleUser({ email: 'other@example.test' }));
+    await assert.rejects(f.service.linkGithub(linkInput), ConflictException);
+    assert.equal(f.updates.length, 0);
+  });
+  it('rejects an account that changes after password verification', async () => {
+    mock.method(globalThis, 'fetch', async () => responseFor(proofBody()));
+    const f = fixture(sampleUser({ id: legacyId, passwordHash }));
+    mock.method(f.database.user, 'updateMany', async () => ({ count: 0 }));
+    await assert.rejects(f.service.linkGithub(linkInput), ConflictException);
+    assert.equal(f.updates.length, 0);
   });
   for (const [name, changes] of [
     ['deactivated account', { isActive: false }],

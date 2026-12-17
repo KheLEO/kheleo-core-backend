@@ -35,6 +35,7 @@ import {
 
 import { verifyContactProof } from './contact-proof';
 import { verifyGithubProof } from './github-proof';
+import { GithubLinkDto } from './dto/github-link.dto';
 
 export interface AuthMeResponse {
   readonly sub: string;
@@ -503,7 +504,17 @@ export class AuthService {
       athleteProfile: { select: { id: true } },
       identityRecord: { select: { status: true } },
     } as const;
-    let user = await this.prisma.user.findUnique({ where: { id: proof.subject }, include });
+    const binding = await this.prisma.user.findUnique({
+      where: { githubSubject: proof.subject },
+      include,
+    });
+    const subjectAccount = await this.prisma.user.findUnique({
+      where: { id: proof.subject },
+      include,
+    });
+    if (binding && subjectAccount && binding.id !== subjectAccount.id)
+      throw new ForbiddenException('Account linking requires maintainer review');
+    let user = binding ?? subjectAccount;
     if (!user) {
       const existingEmail = await this.prisma.user.findUnique({ where: { email: proof.email } });
       if (existingEmail)
@@ -514,6 +525,7 @@ export class AuthService {
         user = await this.prisma.user.create({
           data: {
             id: proof.subject,
+            githubSubject: proof.subject,
             email: proof.email,
             name: proof.name,
             role: UserRole.ATHLETE,
@@ -533,7 +545,11 @@ export class AuthService {
       }
     }
     assertAccountAccess(user);
-    if (user.isRecoveryBlocked || user.email !== proof.email)
+    if (
+      user.isRecoveryBlocked ||
+      user.email !== proof.email ||
+      (user.githubSubject !== null && user.githubSubject !== proof.subject)
+    )
       throw new ForbiddenException('Account linking requires maintainer review');
     const publicRoles: readonly UserRole[] = [UserRole.ATHLETE, UserRole.ORGANIZER, UserRole.SCOUT];
     if (!publicRoles.includes(user.role))
@@ -549,6 +565,67 @@ export class AuthService {
       user.name,
       status,
     );
+  }
+
+  async linkGithub(dto: GithubLinkDto): Promise<AuthResponseDto> {
+    if (dto.confirmLink !== true || !dto.password || dto.password.length > 256)
+      throw new BadRequestException('Confirm linking and enter your existing password.');
+    const proof = await verifyGithubProof(this.configService, dto.identityAccessToken);
+    const existing = await this.prisma.user.findUnique({
+      where: { email: proof.email },
+      include: { identityRecord: { select: { status: true } } },
+    });
+    if (!existing || !existing.passwordHash)
+      throw new UnauthorizedException(
+        'Account linking could not be verified. Contact the maintainers.',
+      );
+    assertAccountAccess(existing);
+    const publicRoles: readonly UserRole[] = [UserRole.ATHLETE, UserRole.ORGANIZER, UserRole.SCOUT];
+    if (existing.isRecoveryBlocked || !publicRoles.includes(existing.role))
+      throw new ForbiddenException('Account linking requires maintainer review');
+    if (!(await this.verifyPassword(dto.password, existing.passwordHash)))
+      throw new UnauthorizedException('The existing KheLEO password could not be verified.');
+    try {
+      await runSerializableTransaction(this.prisma, async (tx) => {
+        const current = await tx.user.findUnique({
+          where: { id: existing.id },
+          include: { identityRecord: { select: { status: true } } },
+        });
+        if (!current) throw new UnauthorizedException('Account linking could not be verified.');
+        assertAccountAccess(current);
+        const subjectAccount = await tx.user.findUnique({ where: { id: proof.subject } });
+        const boundAccount = await tx.user.findUnique({ where: { githubSubject: proof.subject } });
+        if (
+          (subjectAccount && subjectAccount.id !== existing.id) ||
+          (boundAccount && boundAccount.id !== existing.id)
+        )
+          throw new ConflictException(
+            'This GitHub identity is already linked. Contact the maintainers.',
+          );
+        const result = await tx.user.updateMany({
+          where: {
+            id: existing.id,
+            email: proof.email,
+            passwordHash: existing.passwordHash,
+            role: existing.role,
+            isActive: true,
+            isRecoveryBlocked: false,
+            OR: [{ githubSubject: null }, { githubSubject: proof.subject }],
+          },
+          data: { githubSubject: proof.subject },
+        });
+        if (result.count !== 1)
+          throw new ConflictException('Account details changed. Start GitHub sign-in again.');
+        return { linked: true };
+      });
+    } catch (error: unknown) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002')
+        throw new ConflictException(
+          'This GitHub identity is already linked. Contact the maintainers.',
+        );
+      throw error;
+    }
+    return this.githubLogin(dto.identityAccessToken);
   }
 
   /**

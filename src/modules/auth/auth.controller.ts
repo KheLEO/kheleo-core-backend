@@ -14,6 +14,7 @@ import { AuthService, AuthMeResponse, GovernmentIdVerificationResponse } from '.
 import { RegisterDto } from './dto/register.dto';
 import { LoginDto } from './dto/login.dto';
 import { GithubLoginDto } from './dto/github-login.dto';
+import { GithubLinkDto } from './dto/github-link.dto';
 import { VerifyGovIdDto } from './dto/verify-gov-id.dto';
 import { RefreshTokenDto } from './dto/refresh-token.dto';
 import { AuthResponseDto } from './dto/auth-response.dto';
@@ -89,6 +90,17 @@ export class AuthController {
   @ApiOperation({ summary: 'Sign in using a server-verified Supabase GitHub identity' })
   async github(@Body() dto: GithubLoginDto): Promise<AuthResponseDto> {
     return this.authService.githubLogin(dto.identityAccessToken);
+  }
+
+  @Post('github/link')
+  @SetMetadata(FRESH_IDEMPOTENCY_KEY, true)
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(RateLimitGuard)
+  @RateLimit({ keyPrefix: 'auth:github:link', limit: 5, windowSeconds: 300, alwaysEnforce: true })
+  @UseInterceptors(IdempotencyInterceptor)
+  @ApiOperation({ summary: 'Link GitHub after verifying the existing account password' })
+  async linkGithub(@Body() dto: GithubLinkDto): Promise<AuthResponseDto> {
+    return this.authService.linkGithub(dto);
   }
 
   @Post(['verify-government-id', 'verify-gov-id'])
