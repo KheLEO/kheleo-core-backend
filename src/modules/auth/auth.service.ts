@@ -34,6 +34,7 @@ import {
 } from '../../common/constants/india-locations';
 
 import { verifyContactProof } from './contact-proof';
+import { verifyGithubProof } from './github-proof';
 
 export interface AuthMeResponse {
   readonly sub: string;
@@ -493,6 +494,60 @@ export class AuthService {
       athleteProfileId,
       user.name,
       identityStatus,
+    );
+  }
+
+  async githubLogin(identityAccessToken: string): Promise<AuthResponseDto> {
+    const proof = await verifyGithubProof(this.configService, identityAccessToken);
+    const include = {
+      athleteProfile: { select: { id: true } },
+      identityRecord: { select: { status: true } },
+    } as const;
+    let user = await this.prisma.user.findUnique({ where: { id: proof.subject }, include });
+    if (!user) {
+      const existingEmail = await this.prisma.user.findUnique({ where: { email: proof.email } });
+      if (existingEmail)
+        throw new ConflictException(
+          'An existing account uses this email. Contact support to link GitHub without resetting your passport.',
+        );
+      try {
+        user = await this.prisma.user.create({
+          data: {
+            id: proof.subject,
+            email: proof.email,
+            name: proof.name,
+            role: UserRole.ATHLETE,
+            isActive: true,
+            passwordHash: await this.hashPassword(crypto.randomBytes(32).toString('hex')),
+          },
+          include,
+        });
+      } catch (error: unknown) {
+        if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002')
+          throw error;
+        user = await this.prisma.user.findUnique({ where: { id: proof.subject }, include });
+        if (!user)
+          throw new ConflictException(
+            'An existing account uses this email. Contact support to link GitHub.',
+          );
+      }
+    }
+    assertAccountAccess(user);
+    if (user.isRecoveryBlocked || user.email !== proof.email)
+      throw new ForbiddenException('Account linking requires maintainer review');
+    const publicRoles: readonly UserRole[] = [UserRole.ATHLETE, UserRole.ORGANIZER, UserRole.SCOUT];
+    if (!publicRoles.includes(user.role))
+      throw new ForbiddenException('Privileged accounts must use the existing credential sign-in');
+    const status = user.identityRecord?.status ?? VerificationStatus.UNVERIFIED;
+    return this.generateAuthResponse(
+      user.id,
+      user.role,
+      user.phone,
+      user.email,
+      status === VerificationStatus.VERIFIED,
+      user.athleteProfile?.id ?? null,
+      user.name,
+      status,
     );
   }
 
