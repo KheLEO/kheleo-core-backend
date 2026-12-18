@@ -35,7 +35,7 @@ export class AuthController {
   @SetMetadata(FRESH_IDEMPOTENCY_KEY, true)
   @HttpCode(HttpStatus.CREATED)
   @UseGuards(RateLimitGuard)
-  @RateLimit({ keyPrefix: 'auth:register', limit: 30, windowSeconds: 60 })
+  @RateLimit({ keyPrefix: 'auth:register', limit: 30, windowSeconds: 60, alwaysEnforce: true })
   @UseInterceptors(IdempotencyInterceptor)
   @ApiOperation({
     summary: 'Register athlete profile with Anti-Account Reset check',
@@ -65,7 +65,7 @@ export class AuthController {
   @SetMetadata(FRESH_IDEMPOTENCY_KEY, true)
   @HttpCode(HttpStatus.OK)
   @UseGuards(RateLimitGuard)
-  @RateLimit({ keyPrefix: 'auth:login', limit: 30, windowSeconds: 60 })
+  @RateLimit({ keyPrefix: 'auth:login', limit: 30, windowSeconds: 60, alwaysEnforce: true })
   @UseInterceptors(IdempotencyInterceptor)
   @ApiOperation({
     summary: 'Login via verified contact and Government ID proof',

@@ -1,3 +1,5 @@
+> Player access now uses email/phone and an existing password. Supabase contact proof is optional for this path; supplied proofs are still validated. Public signup creates unverified athletes only. The GitHub notes below are retained for the previous recovery path.
+
 # Supabase GitHub sign-in
 
 `POST /api/v1/auth/github` accepts only `identityAccessToken` and requires a fresh Idempotency-Key. The service validates the token against the configured Supabase `/auth/v1/user` endpoint, then requires a confirmed email and a GitHub identity in the server-returned provider data. Caller-supplied email, role and identity claims are rejected by the DTO boundary.

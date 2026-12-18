@@ -130,7 +130,7 @@ export class RegisterDto {
 
   @ApiPropertyOptional({
     description:
-      'Supabase access token proving confirmed contact ownership; required in production',
+      'Optional verified contact proof; public athlete password signup does not require an external account',
   })
   @IsOptional()
   @IsString()

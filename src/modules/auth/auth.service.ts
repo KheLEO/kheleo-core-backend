@@ -148,7 +148,7 @@ export class AuthService {
       process.env.NODE_ENV === 'production';
     const isNodeEnvProduction = process.env.NODE_ENV === 'production';
     const isTest = appEnv === 'test' || nodeEnv === 'test' || !isNodeEnvProduction;
-    const rawPassword = dto.password ?? (isTest ? 'TestPassword123!' : undefined);
+    const rawPassword = dto.password ?? (!isProduction && isTest ? 'TestPassword123!' : undefined);
     if (!rawPassword) {
       throw new BadRequestException('Password is required');
     }
@@ -176,7 +176,11 @@ export class AuthService {
         new Date(dto.profile.dateOfBirth) > new Date())
     )
       throw new BadRequestException('dateOfBirth must be a valid past date');
-    const proof = await verifyContactProof(this.configService, dto);
+    const proof = dto.identityAccessToken
+      ? await verifyContactProof(this.configService, dto)
+      : undefined;
+    if (isProduction && role !== UserRole.ATHLETE)
+      throw new ForbiddenException('Staff accounts require verified administrator provisioning.');
     const production =
       this.configService.get<string>('app.nodeEnv', 'development') === 'production';
     let precomputedIdHash: string | null = null;
@@ -192,6 +196,10 @@ export class AuthService {
         effectiveGovId.idType,
       );
       if (existingRecord) {
+        if (isProduction)
+          throw new ConflictException(
+            'This identity already belongs to a sports passport. Sign in to your existing account with its password.',
+          );
         if (
           ['REVOKED', 'FLAGGED_DUPLICATE'].includes(existingRecord.status) ||
           existingRecord.user.isRecoveryBlocked
@@ -294,7 +302,7 @@ export class AuthService {
     });
 
     if (existingUser) {
-      if (existingUser.passwordHash === null) {
+      if (existingUser.passwordHash === null && !isProduction) {
         // Legacy account recovery / migration: bind password and name
         const updatedUser = await this.prisma.user.update({
           where: { id: existingUser.id },
@@ -440,7 +448,8 @@ export class AuthService {
       throw new UnauthorizedException('Either phone or email must be provided to log in.');
     }
 
-    await verifyContactProof(this.configService, dto);
+    if (dto.identityAccessToken)
+      await verifyContactProof(this.configService, { ...dto, email: rawEmail, phone: rawPhone });
     const user = await this.prisma.user.findFirst({
       where: {
         OR: [
@@ -463,13 +472,23 @@ export class AuthService {
     assertAccountAccess(user);
 
     const isNodeEnvProduction = process.env.NODE_ENV === 'production';
-    const password = dto.password ?? (!isNodeEnvProduction ? 'TestPassword123!' : undefined);
+    const productionPassword =
+      isNodeEnvProduction ||
+      this.configService.get<string>('app.nodeEnv', 'development') === 'production';
+    const password = dto.password ?? (!productionPassword ? 'TestPassword123!' : undefined);
 
     if (!password) {
       throw new UnauthorizedException('Invalid login credentials.');
     }
 
     if (user.passwordHash === null) {
+      if (
+        isNodeEnvProduction ||
+        this.configService.get<string>('app.nodeEnv', 'development') === 'production'
+      )
+        throw new UnauthorizedException(
+          'This account needs password recovery. Contact the maintainers.',
+        );
       // Legacy account: bind password on first login
       const newHash = await this.hashPassword(password);
       await this.prisma.user.update({
@@ -480,6 +499,22 @@ export class AuthService {
       if (!(await this.verifyPassword(password, user.passwordHash))) {
         throw new UnauthorizedException('Invalid login credentials.');
       }
+    }
+
+    const governmentId =
+      dto.governmentId ??
+      (dto.idNumber
+        ? { idNumber: dto.idNumber, idType: dto.idType ?? GovIdType.AADHAAR }
+        : undefined);
+    if (governmentId) {
+      this.identityService.validateId(governmentId.idNumber, governmentId.idType);
+      if (
+        !user.identityRecord ||
+        !this.identityService
+          .computeCandidateHashes(governmentId.idNumber, governmentId.idType)
+          .includes(user.identityRecord.idHash)
+      )
+        throw new UnauthorizedException('Aadhaar does not match this sports passport.');
     }
 
     const identityStatus = user.identityRecord?.status ?? VerificationStatus.UNVERIFIED;
