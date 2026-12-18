@@ -22,9 +22,3 @@ jobs:
           curl -fsS --max-time 65 --retry 2 --retry-delay 5 \
             "https://kheleo-core-backend.onrender.com/api/v1/health"
           echo ""
-
-      - name: Ping KheLEO frontend health endpoint
-        run: |
-          curl -fsS --max-time 65 --retry 2 --retry-delay 5 \
-            "https://kheleo-web-dashboards.onrender.com/api/health"
-          echo ""
