@@ -179,8 +179,6 @@ export class AuthService {
     const proof = dto.identityAccessToken
       ? await verifyContactProof(this.configService, dto)
       : undefined;
-    if (isProduction && role !== UserRole.ATHLETE)
-      throw new ForbiddenException('Staff accounts require verified administrator provisioning.');
     const production =
       this.configService.get<string>('app.nodeEnv', 'development') === 'production';
     let precomputedIdHash: string | null = null;

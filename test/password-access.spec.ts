@@ -3,7 +3,12 @@ import { afterEach, describe, it, mock } from 'node:test';
 import * as assert from 'node:assert/strict';
 import { scryptSync } from 'node:crypto';
 import { UserRole } from '@prisma/client';
-import { createAuthFixture, TEST_SECRET, TEST_DOCUMENT } from './helpers/auth-passport.fixture';
+import {
+  createAuthFixture,
+  createAuthPassportApp,
+  TEST_SECRET,
+  TEST_DOCUMENT,
+} from './helpers/auth-passport.fixture';
 
 const password = 'Synthetic review password 42!';
 const salt = 'synthetic-salt';
@@ -61,10 +66,36 @@ describe('Player password access without a technical provider account', () => {
     await assert.rejects(f.auth.register({ email: f.state.user.email!, password }));
     assert.equal(f.state.user.passwordHash, null);
   });
-  it('rejects public staff provisioning and preserves disabled account protection', async () => {
+  for (const role of [UserRole.ORGANIZER, UserRole.SCOUT]) {
+    it(`creates a pending ${role} account without granting verified access`, async () => {
+      const f = createAuthFixture(production);
+      const result = await f.auth.register({ email: 'new-staff@example.test', password, role });
+      assert.equal(result.user.role, role);
+      assert.equal(result.user.isVerified, false);
+      assert.equal(result.user.isLegit, false);
+      const signedIn = await f.auth.login({ email: 'new-staff@example.test', password });
+      assert.equal(signedIn.user.isVerified, false);
+      assert.equal(signedIn.user.role, role);
+      if (role === UserRole.SCOUT) {
+        const app = await createAuthPassportApp(f);
+        try {
+          const response = await app.inject({
+            method: 'GET',
+            url: '/api/v1/scouts/feed',
+            headers: { authorization: `Bearer ${signedIn.accessToken}` },
+          });
+          assert.equal(response.statusCode, 403);
+          assert.match(response.body, /verification is pending/);
+        } finally {
+          await app.close();
+        }
+      }
+    });
+  }
+  it('rejects public administrator provisioning and preserves disabled account protection', async () => {
     const f = createAuthFixture(production);
     await assert.rejects(
-      f.auth.register({ email: 'new@example.test', password, role: UserRole.ORGANIZER }),
+      f.auth.register({ email: 'new@example.test', password, role: UserRole.SUPER_ADMIN }),
     );
     f.state.user.passwordHash = hash;
     f.state.user.isActive = false;
