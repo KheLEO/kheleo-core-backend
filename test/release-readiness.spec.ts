@@ -110,6 +110,7 @@ describe('Release contact authority and operational safeguards', () => {
     try {
       const result = await f.auth.register({
         email: 'new@fixture.test',
+        password: 'Synthetic production password 42!',
         identityAccessToken: 'synthetic',
         governmentId: { idType: GovIdType.AADHAAR, idNumber: '123498761234' },
       });

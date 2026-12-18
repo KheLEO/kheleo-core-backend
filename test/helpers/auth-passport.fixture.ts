@@ -128,6 +128,7 @@ export function createAuthFixture(options: FixtureOptions = {}) {
     id: TEST_USER_ID,
     name: 'Test Athlete',
     passwordHash: null,
+    githubSubject: null,
     phone: '+919000000001',
     email: 'athlete@fixture.test',
     role: UserRole.ATHLETE,
