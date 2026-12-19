@@ -54,8 +54,6 @@ The application is organized by domain under `src/modules`, with shared guards, 
 - pnpm 10.32.0 (pinned in `package.json`; Corepack selects this version)
 - Docker with Docker Compose, or compatible PostgreSQL/PostGIS and Redis instances
 
-Production rollout instructions, secret generation, database/Redis setup, and dashboard integration are in [PRODUCTION_DEPLOYMENT.md](PRODUCTION_DEPLOYMENT.md). The current finding-by-finding verification is in [BACKEND_AUDIT_REPORT.md](BACKEND_AUDIT_REPORT.md).
-
 ## Local setup
 
 1. Install dependencies and create the local environment file.
@@ -137,7 +135,7 @@ openssl rsa -pubout -in keys/private.pem -out keys/public.pem
 | `pnpm prisma:deploy`   | Apply committed migrations                |
 | `pnpm test`            | Run the seven project spec suites         |
 
-Run `pnpm build` before `pnpm start:prod`. The build emits `dist/main.js` and a compatibility shim at `dist/src/main.js`; both entrypoints start the same application. Build output excludes tests and audit evidence.
+Run `pnpm build` before `pnpm start:prod`. The build emits `dist/main.js` and a compatibility shim at `dist/src/main.js`; both entrypoints start the same application. Build output excludes tests.
 
 `GET /api/v1/health` is public and requires no headers. It returns `{ status, db, redis, uptime }` directly, with HTTP 200 for `status: "ok"` or HTTP 503 for `status: "degraded"`. Database and Redis probes run concurrently with a one-second deadline each; dependency results are `"ok"` or `"unavailable"`, and uptime is measured in seconds.
 
@@ -167,7 +165,7 @@ Successful responses are cached for 24 hours per authenticated user, HTTP method
 
 Login and refresh still require idempotency keys and acquire request locks, but always execute credential/account checks rather than replaying cached token responses. Outreach checks scout visibility before cache lookup, including repeated requests after an athlete opts out.
 
-`GET /users/profile` initializes an incomplete passport if necessary. Its birth date, gender, and primary sport remain `null` until supplied; `isProfileComplete` reports completion, and drafts default to scout visibility off. Apply the follow-up `20261105010000_allow_incomplete_passports` migration with `pnpm prisma:deploy`. The original Phase 1 baseline is unchanged. Tournament and pool entry require a completed passport and a verified identity.
+`GET /users/profile` initializes an incomplete passport if necessary. Its birth date, gender, and primary sport remain `null` until supplied; `isProfileComplete` reports completion, and drafts default to scout visibility off. Apply the follow-up `20261105010000_allow_incomplete_passports` migration with `pnpm prisma:deploy`. The initial baseline migration is unchanged. Tournament and pool entry require a completed passport and a verified identity.
 
 `POST /users/profile` and `PATCH /users/profile` upsert only the authenticated user's metadata and sport roles. Both accept camelCase and snake_case profile fields, including `sportRecords`/`sport_records`. Latitude and longitude are bounded to ±90 and ±180. Athlete writes cannot set verified metrics, earned badges, GTI, or match counters; existing scores and counters survive profile updates.
 
@@ -247,7 +245,7 @@ All routes below are under `/api/v1`.
 | `POST /scouts/dossiers/:athleteId/outreach`                               | Scout/federation/super admin + idempotency key               | Append trial/sponsorship/bookmark history                              |
 | `GET /heatmaps/regional`                                                  | Public                                                       | Return state-qualified district aggregates, centroid, and is_complete  |
 
-Additional Phase 4 routes:
+Additional operational and admin routes:
 
 | Method and route                                                            | Access                                                           | Purpose                                                                                            |
 | --------------------------------------------------------------------------- | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
@@ -405,16 +403,15 @@ The migration suite executes the committed migration chain in embedded Postgres/
 
 Private and unlicensed. See `package.json`.
 
-Phase 5 adds durable outbox delivery/retry intents, production contact proof, pending identity approval, administrative recovery blocking, Redis URL/TLS/ACL settings, and Data API isolation. Apply all migrations before startup. Queue/event recovery is at least once; clients should reconcile with durable REST state and deduplicate recovered event IDs or business IDs. Scout alert lists retain their array response and accept cursor_id/limit with X-Next-Cursor for the next page. Registration never marks fees paid without settlement.
+## Reliability and rollout notes
 
-Run the complete embedded PostGIS/PGlite test suite on Node 24. CI checks the Node 22 application build, compiled probes, native PostGIS/Redis integration and container separately; the full pinned WASM test suite runs on Node 24.
-
-## Prompt 1 contract and rollout changes
-
+- Durable outbox delivery/retry intents, production contact proof, pending identity approval, administrative recovery blocking, Redis URL/TLS/ACL settings, and Data API isolation are enabled. Apply all committed migrations before startup.
+- Queue/event recovery is at least once; clients should reconcile with durable REST state and deduplicate recovered event IDs or business IDs. Scout alert lists retain their array response and accept `cursor_id`/`limit` with `X-Next-Cursor` for the next page. Registration never marks fees paid without settlement.
 - `POST /api/v1/auth/logout` revokes all refresh families in a serializable transaction. Refresh rotation and successor issuance are atomic; inactive/revoked/duplicate identities cannot authenticate or refresh.
 - `/auth/verify-gov-id` aliases `/auth/verify-government-id`. `GET/POST/PATCH /users/profile` targets the authenticated passport. `biomechanicalScore` is returned directly.
 - Nearby discovery returns `{ data, next_cursor, has_more }`, ordered by exact distance then UUID on both spatial and fallback paths. Clients should follow `next_cursor` until `has_more` is false.
-- The frontend uses FULL_V2 canonical drill signatures covering sport, frame count, flags, joint summaries, timestamp, athlete, calibration version, and pose digest. Unique `(athlete_id, client_pose_digest)` prevents awarding the same pose series again with a new timestamp.
-- Apply `20261106000000_telemetry_provenance` with `pnpm prisma:deploy` before deploying this code. It adds BLE/simulator provenance, baseline labels, and pose-digest replay protection.
+- Clients use `FULL_V2` canonical drill signatures covering sport, frame count, flags, joint summaries, timestamp, athlete, calibration version, and pose digest. Unique `(athlete_id, client_pose_digest)` prevents awarding the same pose series again with a new timestamp.
+- Apply `20261106000000_telemetry_provenance` with `pnpm prisma:deploy` before deploying. It adds BLE/simulator provenance, baseline labels, and pose-digest replay protection.
+- Run the complete embedded PostGIS/PGlite test suite on Node 24. CI checks the Node 22 application build, compiled probes, native PostGIS/Redis integration, and container separately; the full pinned WASM test suite runs on Node 24.
 
 Scoring policy 1.0.0 is an engineering reference policy. These changes do not provide camera/device attestation, physical-sensor certification, or medical validation.

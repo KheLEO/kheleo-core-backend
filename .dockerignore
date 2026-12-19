@@ -8,6 +8,8 @@ build
 keys
 *.pem
 *.key
+*.p12
+*.jks
 *.hex
 .local-keys
 **/*.log
