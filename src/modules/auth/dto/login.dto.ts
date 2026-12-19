@@ -6,6 +6,7 @@ import {
   IsOptional,
   IsString,
   MaxLength,
+  MinLength,
   Matches,
   ValidateIf,
   ValidateNested,
@@ -16,8 +17,7 @@ import { GovernmentIdInputDto } from './register.dto';
 
 export class LoginDto {
   @ApiPropertyOptional({
-    description:
-      'Supabase access token proving confirmed contact ownership; required in production',
+    description: 'Optional Supabase proof when a verified contact flow is used',
   })
   @IsOptional()
   @IsString()
@@ -45,6 +45,8 @@ export class LoginDto {
   @ApiPropertyOptional({ example: 'SecurePassword123' })
   @IsOptional()
   @IsString()
+  @MinLength(6)
+  @MaxLength(128)
   readonly password?: string;
 
   @ApiPropertyOptional({ type: GovernmentIdInputDto })

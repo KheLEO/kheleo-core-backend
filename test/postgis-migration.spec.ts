@@ -35,6 +35,48 @@ describe('PostGIS baseline migration', () => {
     await database.close();
   });
 
+  it('binds one GitHub subject without replacing the existing user or passport', async () => {
+    const userId = randomUUID();
+    const anotherId = randomUUID();
+    const passportId = randomUUID();
+    const githubSubject = randomUUID();
+    try {
+      for (const id of [userId, anotherId])
+        await database.query(
+          "INSERT INTO users(id,role,is_active,updated_at) VALUES($1,'ATHLETE',true,now())",
+          [id],
+        );
+      await database.query(
+        "INSERT INTO athlete_profiles(id,user_id,district,state,updated_at) VALUES($1,$2,'Pune','Maharashtra',now())",
+        [passportId, userId],
+      );
+      await database.query('UPDATE users SET github_subject=$1 WHERE id=$2', [
+        githubSubject,
+        userId,
+      ]);
+      const result = await database.query<{
+        id: string;
+        passport_id: string;
+        github_subject: string;
+      }>(
+        'SELECT u.id,u.github_subject,a.id AS passport_id FROM users u JOIN athlete_profiles a ON a.user_id=u.id WHERE u.github_subject=$1',
+        [githubSubject],
+      );
+      assert.deepEqual(result.rows, [
+        { id: userId, passport_id: passportId, github_subject: githubSubject },
+      ]);
+      await assert.rejects(
+        database.query('UPDATE users SET github_subject=$1 WHERE id=$2', [
+          githubSubject,
+          anotherId,
+        ]),
+        /unique/i,
+      );
+    } finally {
+      await database.query('DELETE FROM users WHERE id IN ($1,$2)', [userId, anotherId]);
+    }
+  });
+
   it('upgrades existing hardware evidence and queues one policy refresh per accessible athlete', async () => {
     const legacy = new PGlite('memory://', { extensions: { postgis } });
     try {

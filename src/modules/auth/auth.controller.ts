@@ -13,6 +13,8 @@ import { ApiTags, ApiOperation, ApiResponse, ApiBearerAuth, ApiHeader } from '@n
 import { AuthService, AuthMeResponse, GovernmentIdVerificationResponse } from './auth.service';
 import { RegisterDto } from './dto/register.dto';
 import { LoginDto } from './dto/login.dto';
+import { GithubLoginDto } from './dto/github-login.dto';
+import { GithubLinkDto } from './dto/github-link.dto';
 import { VerifyGovIdDto } from './dto/verify-gov-id.dto';
 import { RefreshTokenDto } from './dto/refresh-token.dto';
 import { AuthResponseDto } from './dto/auth-response.dto';
@@ -33,7 +35,7 @@ export class AuthController {
   @SetMetadata(FRESH_IDEMPOTENCY_KEY, true)
   @HttpCode(HttpStatus.CREATED)
   @UseGuards(RateLimitGuard)
-  @RateLimit({ keyPrefix: 'auth:register', limit: 30, windowSeconds: 60 })
+  @RateLimit({ keyPrefix: 'auth:register', limit: 30, windowSeconds: 60, alwaysEnforce: true })
   @UseInterceptors(IdempotencyInterceptor)
   @ApiOperation({
     summary: 'Register athlete profile with Anti-Account Reset check',
@@ -63,7 +65,7 @@ export class AuthController {
   @SetMetadata(FRESH_IDEMPOTENCY_KEY, true)
   @HttpCode(HttpStatus.OK)
   @UseGuards(RateLimitGuard)
-  @RateLimit({ keyPrefix: 'auth:login', limit: 30, windowSeconds: 60 })
+  @RateLimit({ keyPrefix: 'auth:login', limit: 30, windowSeconds: 60, alwaysEnforce: true })
   @UseInterceptors(IdempotencyInterceptor)
   @ApiOperation({
     summary: 'Login via verified contact and Government ID proof',
@@ -77,6 +79,28 @@ export class AuthController {
   })
   async login(@Body() dto: LoginDto): Promise<AuthResponseDto> {
     return this.authService.login(dto);
+  }
+
+  @Post('github')
+  @SetMetadata(FRESH_IDEMPOTENCY_KEY, true)
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(RateLimitGuard)
+  @RateLimit({ keyPrefix: 'auth:github', limit: 30, windowSeconds: 60 })
+  @UseInterceptors(IdempotencyInterceptor)
+  @ApiOperation({ summary: 'Sign in using a server-verified Supabase GitHub identity' })
+  async github(@Body() dto: GithubLoginDto): Promise<AuthResponseDto> {
+    return this.authService.githubLogin(dto.identityAccessToken);
+  }
+
+  @Post('github/link')
+  @SetMetadata(FRESH_IDEMPOTENCY_KEY, true)
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(RateLimitGuard)
+  @RateLimit({ keyPrefix: 'auth:github:link', limit: 5, windowSeconds: 300, alwaysEnforce: true })
+  @UseInterceptors(IdempotencyInterceptor)
+  @ApiOperation({ summary: 'Link GitHub after verifying the existing account password' })
+  async linkGithub(@Body() dto: GithubLinkDto): Promise<AuthResponseDto> {
+    return this.authService.linkGithub(dto);
   }
 
   @Post(['verify-government-id', 'verify-gov-id'])
@@ -161,8 +185,13 @@ export class AuthController {
   @Get('me')
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth()
-  @ApiOperation({ summary: 'Get current authenticated token identity and identity verification status' })
-  @ApiResponse({ status: HttpStatus.OK, description: 'Token payload with synchronized identity verification status' })
+  @ApiOperation({
+    summary: 'Get current authenticated token identity and identity verification status',
+  })
+  @ApiResponse({
+    status: HttpStatus.OK,
+    description: 'Token payload with synchronized identity verification status',
+  })
   async getProfile(@CurrentUser() user: AuthenticatedJwtUser): Promise<AuthMeResponse> {
     return this.authService.getMe(user);
   }

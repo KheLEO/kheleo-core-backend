@@ -34,6 +34,8 @@ import {
 } from '../../common/constants/india-locations';
 
 import { verifyContactProof } from './contact-proof';
+import { verifyGithubProof } from './github-proof';
+import { GithubLinkDto } from './dto/github-link.dto';
 
 export interface AuthMeResponse {
   readonly sub: string;
@@ -146,7 +148,7 @@ export class AuthService {
       process.env.NODE_ENV === 'production';
     const isNodeEnvProduction = process.env.NODE_ENV === 'production';
     const isTest = appEnv === 'test' || nodeEnv === 'test' || !isNodeEnvProduction;
-    const rawPassword = dto.password ?? (isTest ? 'TestPassword123!' : undefined);
+    const rawPassword = dto.password ?? (!isProduction && isTest ? 'TestPassword123!' : undefined);
     if (!rawPassword) {
       throw new BadRequestException('Password is required');
     }
@@ -174,7 +176,9 @@ export class AuthService {
         new Date(dto.profile.dateOfBirth) > new Date())
     )
       throw new BadRequestException('dateOfBirth must be a valid past date');
-    const proof = await verifyContactProof(this.configService, dto);
+    const proof = dto.identityAccessToken
+      ? await verifyContactProof(this.configService, dto)
+      : undefined;
     const production =
       this.configService.get<string>('app.nodeEnv', 'development') === 'production';
     let precomputedIdHash: string | null = null;
@@ -190,6 +194,10 @@ export class AuthService {
         effectiveGovId.idType,
       );
       if (existingRecord) {
+        if (isProduction)
+          throw new ConflictException(
+            'This identity already belongs to a sports passport. Sign in to your existing account with its password.',
+          );
         if (
           ['REVOKED', 'FLAGGED_DUPLICATE'].includes(existingRecord.status) ||
           existingRecord.user.isRecoveryBlocked
@@ -292,7 +300,7 @@ export class AuthService {
     });
 
     if (existingUser) {
-      if (existingUser.passwordHash === null) {
+      if (existingUser.passwordHash === null && !isProduction) {
         // Legacy account recovery / migration: bind password and name
         const updatedUser = await this.prisma.user.update({
           where: { id: existingUser.id },
@@ -438,7 +446,8 @@ export class AuthService {
       throw new UnauthorizedException('Either phone or email must be provided to log in.');
     }
 
-    await verifyContactProof(this.configService, dto);
+    if (dto.identityAccessToken)
+      await verifyContactProof(this.configService, { ...dto, email: rawEmail, phone: rawPhone });
     const user = await this.prisma.user.findFirst({
       where: {
         OR: [
@@ -461,13 +470,23 @@ export class AuthService {
     assertAccountAccess(user);
 
     const isNodeEnvProduction = process.env.NODE_ENV === 'production';
-    const password = dto.password ?? (!isNodeEnvProduction ? 'TestPassword123!' : undefined);
+    const productionPassword =
+      isNodeEnvProduction ||
+      this.configService.get<string>('app.nodeEnv', 'development') === 'production';
+    const password = dto.password ?? (!productionPassword ? 'TestPassword123!' : undefined);
 
     if (!password) {
       throw new UnauthorizedException('Invalid login credentials.');
     }
 
     if (user.passwordHash === null) {
+      if (
+        isNodeEnvProduction ||
+        this.configService.get<string>('app.nodeEnv', 'development') === 'production'
+      )
+        throw new UnauthorizedException(
+          'This account needs password recovery. Contact the maintainers.',
+        );
       // Legacy account: bind password on first login
       const newHash = await this.hashPassword(password);
       await this.prisma.user.update({
@@ -478,6 +497,22 @@ export class AuthService {
       if (!(await this.verifyPassword(password, user.passwordHash))) {
         throw new UnauthorizedException('Invalid login credentials.');
       }
+    }
+
+    const governmentId =
+      dto.governmentId ??
+      (dto.idNumber
+        ? { idNumber: dto.idNumber, idType: dto.idType ?? GovIdType.AADHAAR }
+        : undefined);
+    if (governmentId) {
+      this.identityService.validateId(governmentId.idNumber, governmentId.idType);
+      if (
+        !user.identityRecord ||
+        !this.identityService
+          .computeCandidateHashes(governmentId.idNumber, governmentId.idType)
+          .includes(user.identityRecord.idHash)
+      )
+        throw new UnauthorizedException('Aadhaar does not match this sports passport.');
     }
 
     const identityStatus = user.identityRecord?.status ?? VerificationStatus.UNVERIFIED;
@@ -494,6 +529,136 @@ export class AuthService {
       user.name,
       identityStatus,
     );
+  }
+
+  async githubLogin(identityAccessToken: string): Promise<AuthResponseDto> {
+    const proof = await verifyGithubProof(this.configService, identityAccessToken);
+    const include = {
+      athleteProfile: { select: { id: true } },
+      identityRecord: { select: { status: true } },
+    } as const;
+    const binding = await this.prisma.user.findUnique({
+      where: { githubSubject: proof.subject },
+      include,
+    });
+    const subjectAccount = await this.prisma.user.findUnique({
+      where: { id: proof.subject },
+      include,
+    });
+    if (binding && subjectAccount && binding.id !== subjectAccount.id)
+      throw new ForbiddenException('Account linking requires maintainer review');
+    let user = binding ?? subjectAccount;
+    if (!user) {
+      const existingEmail = await this.prisma.user.findUnique({ where: { email: proof.email } });
+      if (existingEmail)
+        throw new ConflictException(
+          'An existing account uses this email. Contact support to link GitHub without resetting your passport.',
+        );
+      try {
+        user = await this.prisma.user.create({
+          data: {
+            id: proof.subject,
+            githubSubject: proof.subject,
+            email: proof.email,
+            name: proof.name,
+            role: UserRole.ATHLETE,
+            isActive: true,
+            passwordHash: await this.hashPassword(crypto.randomBytes(32).toString('hex')),
+          },
+          include,
+        });
+      } catch (error: unknown) {
+        if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002')
+          throw error;
+        user = await this.prisma.user.findUnique({ where: { id: proof.subject }, include });
+        if (!user)
+          throw new ConflictException(
+            'An existing account uses this email. Contact support to link GitHub.',
+          );
+      }
+    }
+    assertAccountAccess(user);
+    if (
+      user.isRecoveryBlocked ||
+      user.email !== proof.email ||
+      (user.githubSubject !== null && user.githubSubject !== proof.subject)
+    )
+      throw new ForbiddenException('Account linking requires maintainer review');
+    const publicRoles: readonly UserRole[] = [UserRole.ATHLETE, UserRole.ORGANIZER, UserRole.SCOUT];
+    if (!publicRoles.includes(user.role))
+      throw new ForbiddenException('Privileged accounts must use the existing credential sign-in');
+    const status = user.identityRecord?.status ?? VerificationStatus.UNVERIFIED;
+    return this.generateAuthResponse(
+      user.id,
+      user.role,
+      user.phone,
+      user.email,
+      status === VerificationStatus.VERIFIED,
+      user.athleteProfile?.id ?? null,
+      user.name,
+      status,
+    );
+  }
+
+  async linkGithub(dto: GithubLinkDto): Promise<AuthResponseDto> {
+    if (dto.confirmLink !== true || !dto.password || dto.password.length > 256)
+      throw new BadRequestException('Confirm linking and enter your existing password.');
+    const proof = await verifyGithubProof(this.configService, dto.identityAccessToken);
+    const existing = await this.prisma.user.findUnique({
+      where: { email: proof.email },
+      include: { identityRecord: { select: { status: true } } },
+    });
+    if (!existing || !existing.passwordHash)
+      throw new UnauthorizedException(
+        'Account linking could not be verified. Contact the maintainers.',
+      );
+    assertAccountAccess(existing);
+    const publicRoles: readonly UserRole[] = [UserRole.ATHLETE, UserRole.ORGANIZER, UserRole.SCOUT];
+    if (existing.isRecoveryBlocked || !publicRoles.includes(existing.role))
+      throw new ForbiddenException('Account linking requires maintainer review');
+    if (!(await this.verifyPassword(dto.password, existing.passwordHash)))
+      throw new UnauthorizedException('The existing KheLEO password could not be verified.');
+    try {
+      await runSerializableTransaction(this.prisma, async (tx) => {
+        const current = await tx.user.findUnique({
+          where: { id: existing.id },
+          include: { identityRecord: { select: { status: true } } },
+        });
+        if (!current) throw new UnauthorizedException('Account linking could not be verified.');
+        assertAccountAccess(current);
+        const subjectAccount = await tx.user.findUnique({ where: { id: proof.subject } });
+        const boundAccount = await tx.user.findUnique({ where: { githubSubject: proof.subject } });
+        if (
+          (subjectAccount && subjectAccount.id !== existing.id) ||
+          (boundAccount && boundAccount.id !== existing.id)
+        )
+          throw new ConflictException(
+            'This GitHub identity is already linked. Contact the maintainers.',
+          );
+        const result = await tx.user.updateMany({
+          where: {
+            id: existing.id,
+            email: proof.email,
+            passwordHash: existing.passwordHash,
+            role: existing.role,
+            isActive: true,
+            isRecoveryBlocked: false,
+            OR: [{ githubSubject: null }, { githubSubject: proof.subject }],
+          },
+          data: { githubSubject: proof.subject },
+        });
+        if (result.count !== 1)
+          throw new ConflictException('Account details changed. Start GitHub sign-in again.');
+        return { linked: true };
+      });
+    } catch (error: unknown) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002')
+        throw new ConflictException(
+          'This GitHub identity is already linked. Contact the maintainers.',
+        );
+      throw error;
+    }
+    return this.githubLogin(dto.identityAccessToken);
   }
 
   /**
