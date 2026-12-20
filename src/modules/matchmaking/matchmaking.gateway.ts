@@ -8,6 +8,7 @@ import {
   ConnectedSocket,
 } from '@nestjs/websockets';
 import { ForbiddenException, Logger, Optional, UseGuards } from '@nestjs/common';
+import { isUUID } from 'class-validator';
 
 import {
   AuthenticatedSocket,
@@ -57,16 +58,15 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection {
   }
 
   @SubscribeMessage('join:user')
-  handleJoinUser(
+  async handleJoinUser(
     @ConnectedSocket() client: AuthenticatedSocket,
-    @MessageBody() data: { userId: string },
-  ): void {
-    if (!client.data.user || client.data.user.sub !== data.userId) {
+    @MessageBody() data: { userId?: string } | null | undefined,
+  ): Promise<void> {
+    const userId = data?.userId;
+    if (typeof userId !== 'string' || !isUUID(userId) || client.data.user?.sub !== userId) {
       throw new ForbiddenException("Cannot subscribe to another user's room.");
     }
-    const room = `user:${data.userId}`;
-    void client.join(room);
-    this.logger.debug(`Socket ${client.id} joined user room ${room}`);
+    await this.joinRoom(client, `user:${userId}`);
   }
 
   @SubscribeMessage('join:bracket')
@@ -76,9 +76,17 @@ export class MatchmakingGateway implements OnGatewayInit, OnGatewayConnection {
   ): Promise<void> {
     if (!(await this.access.canJoin(client.data.user, 'bracket', data?.bracketId)))
       throw new ForbiddenException('Cannot subscribe to this bracket.');
-    const room = `bracket:${data.bracketId}`;
-    void client.join(room);
-    this.logger.debug(`Socket ${client.id} joined bracket room ${room}`);
+    await this.joinRoom(client, `bracket:${data.bracketId}`);
+  }
+
+  private async joinRoom(client: AuthenticatedSocket, room: string): Promise<void> {
+    try {
+      await client.join(room);
+    } catch (error) {
+      this.logger.error(`Socket ${client.id} failed to join room ${room}`, error);
+      throw error;
+    }
+    this.logger.debug(`Socket ${client.id} joined room ${room}`);
   }
 
   /**
