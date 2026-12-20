@@ -4,7 +4,7 @@
   "description": "Edge-AI & IoT sports platform backend for talent discovery, matchmaking, and player safety",
   "author": "Kheleo Engineering",
   "private": true,
-  "license": "UNLICENSED",
+  "license": "Apache-2.0",
   "packageManager": "pnpm@10.32.0",
   "engines": {
     "node": ">=20.0.0"
