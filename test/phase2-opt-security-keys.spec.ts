@@ -8,7 +8,13 @@ import { ConfigService } from '@nestjs/config';
 import { sign, verify } from 'jsonwebtoken';
 import { loadLocalJwtKeys } from '../src/modules/auth/jwt-keys';
 import { validateEnvironment } from '../src/config/validate-environment';
-import { createAuthFixture, createAuthPassportApp, TEST_DOCUMENT } from './helpers/auth-passport.fixture';
+import {
+  createAuthFixture,
+  createAuthPassportApp,
+  TEST_DOCUMENT,
+  TEST_PASSWORD,
+  TEST_PASSWORD_HASH,
+} from './helpers/auth-passport.fixture';
 
 function mockConfig(values: Record<string, unknown>): ConfigService {
   return {
@@ -103,8 +109,10 @@ describe('Phase 2 Task 1: RSA-3072 Key Loading, Rotation & Build Hardening', () 
         'auth.jwtPublicKey': Buffer.from(rsa3072.publicKey, 'utf8').toString('base64'),
       },
     });
+    fixture.state.user.passwordHash = TEST_PASSWORD_HASH;
     const loginRes = await fixture.auth.login({
       email: fixture.state.user.email!,
+      password: TEST_PASSWORD,
       governmentId: { idType: 'AADHAAR' as never, idNumber: TEST_DOCUMENT },
     });
     const verified = verify(loginRes.accessToken, rsa3072.publicKey, { algorithms: ['RS256'] }) as {

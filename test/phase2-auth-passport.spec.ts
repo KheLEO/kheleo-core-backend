@@ -1,5 +1,6 @@
-import { describe, it } from 'node:test';
+import { afterEach, describe, it, mock } from 'node:test';
 import * as assert from 'node:assert';
+import { scryptSync } from 'node:crypto';
 import { IdentityService } from '../src/modules/identity/identity.service';
 import { PrismaService } from '../src/infrastructure/database/prisma.service';
 import { ConfigService } from '@nestjs/config';
@@ -15,7 +16,12 @@ import {
 } from '@nestjs/common';
 import { LoginDto } from '../src/modules/auth/dto/login.dto';
 import { VerifyGovIdDto } from '../src/modules/auth/dto/verify-gov-id.dto';
-import { createAuthFixture, TEST_DOCUMENT } from './helpers/auth-passport.fixture';
+import {
+  createAuthFixture,
+  TEST_DOCUMENT,
+  TEST_PASSWORD,
+  TEST_PASSWORD_HASH,
+} from './helpers/auth-passport.fixture';
 import { JwtStrategy } from '../src/modules/auth/strategies/jwt.strategy';
 import { decode } from 'jsonwebtoken';
 
@@ -51,15 +57,22 @@ describe('Phase 2: Identity, Anti-Account Reset, & Passport Tests', () => {
       assert.match(hash, /^[a-f0-9]{64}$/);
     });
 
-    it('re-attaches the permanent profile when Gov ID and contact both match', async () => {
+    it('blocks deactivated permanent profile re-attachment and requires password when active', async () => {
+      const permanentPepper = 'test_pepper_3847291837492817';
+      const permanentHash = `perm-salt:${scryptSync(`${TEST_PASSWORD}:${permanentPepper}`, 'perm-salt', 64).toString('hex')}`;
       const permanentUser = {
         id: 'historical-user-id',
         phone: '+919876543210',
         email: 'athlete@kheleo.test',
+        name: 'Existing Athlete',
+        passwordHash: permanentHash,
         role: UserRole.ATHLETE,
         isActive: false,
+        isRecoveryBlocked: false,
         athleteProfile: { id: 'permanent-profile-id' },
       };
+      let identityUpdates = 0;
+      let userUpdateManyCalls = 0;
       const reattachPrisma = {
         identityVerification: {
           findUnique: async () => ({
@@ -69,10 +82,28 @@ describe('Phase 2: Identity, Anti-Account Reset, & Passport Tests', () => {
             status: 'VERIFIED',
             user: permanentUser,
           }),
-          update: async () => ({}),
+          update: async () => {
+            identityUpdates += 1;
+            return {};
+          },
         },
         user: {
-          update: async () => ({ ...permanentUser, isActive: true }),
+          updateMany: async ({
+            where,
+            data,
+          }: {
+            where: Readonly<Record<string, unknown>>;
+            data: Readonly<Record<string, unknown>>;
+          }) => {
+            userUpdateManyCalls += 1;
+            const matches = Object.entries(where).every(
+              ([key, value]) => permanentUser[key as keyof typeof permanentUser] === value,
+            );
+            if (!matches) return { count: 0 };
+            Object.assign(permanentUser, data);
+            return { count: 1 };
+          },
+          findUniqueOrThrow: async () => permanentUser,
         },
         refreshToken: {
           create: async () => ({}),
@@ -90,8 +121,39 @@ describe('Phase 2: Identity, Anti-Account Reset, & Passport Tests', () => {
         mockConfigService as unknown as ConfigService,
       );
 
+      await assert.rejects(
+        auth.register({
+          phone: permanentUser.phone,
+          password: TEST_PASSWORD,
+          governmentId: {
+            idType: GovIdType.AADHAAR,
+            idNumber: '542189012345',
+          },
+        }),
+        ForbiddenException,
+      );
+      assert.strictEqual(permanentUser.isActive, false);
+      assert.strictEqual(userUpdateManyCalls, 0);
+      assert.strictEqual(identityUpdates, 0);
+
+      permanentUser.isActive = true;
+      await assert.rejects(
+        auth.register({
+          phone: permanentUser.phone,
+          password: 'WrongPassword123!',
+          governmentId: {
+            idType: GovIdType.AADHAAR,
+            idNumber: '542189012345',
+          },
+        }),
+        UnauthorizedException,
+      );
+      assert.strictEqual(userUpdateManyCalls, 0);
+      assert.strictEqual(identityUpdates, 0);
+
       const result = await auth.register({
         phone: permanentUser.phone,
+        password: TEST_PASSWORD,
         governmentId: {
           idType: GovIdType.AADHAAR,
           idNumber: '542189012345',
@@ -101,6 +163,8 @@ describe('Phase 2: Identity, Anti-Account Reset, & Passport Tests', () => {
       assert.strictEqual(result.user.id, permanentUser.id);
       assert.strictEqual(result.user.athleteProfileId, 'permanent-profile-id');
       assert.strictEqual(result.user.isVerified, true);
+      assert.strictEqual(permanentUser.passwordHash, permanentHash);
+      assert.strictEqual(identityUpdates, 1);
     });
 
     it('blocks profile takeover when Gov ID matches but contact does not', async () => {
@@ -142,6 +206,7 @@ describe('Phase 2: Identity, Anti-Account Reset, & Passport Tests', () => {
       await assert.rejects(
         auth.register({
           phone: '+919999999999',
+          password: TEST_PASSWORD,
           governmentId: {
             idType: GovIdType.AADHAAR,
             idNumber: '542189012345',
@@ -160,7 +225,11 @@ describe('Phase 2: Identity, Anti-Account Reset, & Passport Tests', () => {
         mockConfigService as unknown as ConfigService,
       );
       await assert.rejects(
-        auth.register({ phone: '+919876543210', role: UserRole.SUPER_ADMIN }),
+        auth.register({
+          phone: '+919876543210',
+          password: TEST_PASSWORD,
+          role: UserRole.SUPER_ADMIN,
+        }),
         ForbiddenException,
       );
     });
@@ -261,8 +330,11 @@ describe('Phase 2: Identity, Anti-Account Reset, & Passport Tests', () => {
 });
 
 describe('Phase 2 auth, identity rotation, and passport regressions', () => {
+  afterEach(() => mock.restoreAll());
+
   const login = {
     phone: '+919000000001',
+    password: TEST_PASSWORD,
     governmentId: { idType: GovIdType.AADHAAR, idNumber: TEST_DOCUMENT },
   };
 
@@ -291,6 +363,7 @@ describe('Phase 2 auth, identity rotation, and passport regressions', () => {
       fixture.state.user.identityRecord = null;
       const result = await fixture.auth.register({
         email: 'default-aadhaar-reg@fixture.test',
+        password: TEST_PASSWORD,
         governmentId: {
           idNumber: TEST_DOCUMENT,
         } as unknown as { idType: GovIdType; idNumber: string },
@@ -301,6 +374,7 @@ describe('Phase 2 auth, identity rotation, and passport regressions', () => {
 
     it('defaults idType to AADHAAR and succeeds when logging in without specifying idType', async () => {
       const fixture = createAuthFixture();
+      fixture.state.user.passwordHash = TEST_PASSWORD_HASH;
       const pipe = new ValidationPipe({
         transform: true,
         whitelist: true,
@@ -309,6 +383,7 @@ describe('Phase 2 auth, identity rotation, and passport regressions', () => {
       const transformedDto = (await pipe.transform(
         {
           phone: login.phone,
+          password: TEST_PASSWORD,
           governmentId: { idNumber: TEST_DOCUMENT },
         },
         { type: 'body', metatype: LoginDto },
@@ -322,6 +397,7 @@ describe('Phase 2 auth, identity rotation, and passport regressions', () => {
 
     it('defaults idType to AADHAAR and succeeds when logging in with top-level idNumber', async () => {
       const fixture = createAuthFixture();
+      fixture.state.user.passwordHash = TEST_PASSWORD_HASH;
       const pipe = new ValidationPipe({
         transform: true,
         whitelist: true,
@@ -330,6 +406,7 @@ describe('Phase 2 auth, identity rotation, and passport regressions', () => {
       const transformedDto = (await pipe.transform(
         {
           phone: login.phone,
+          password: TEST_PASSWORD,
           idNumber: TEST_DOCUMENT,
         },
         { type: 'body', metatype: LoginDto },
@@ -418,6 +495,7 @@ describe('Phase 2 auth, identity rotation, and passport regressions', () => {
   ] as const) {
     it(`blocks ${status} accounts on both login and refresh before issuing tokens`, async () => {
       const fixture = createAuthFixture();
+      fixture.state.user.passwordHash = TEST_PASSWORD_HASH;
       if (status === 'deactivated') fixture.state.user.isActive = false;
       else {
         assert.ok(fixture.state.user.identityRecord);
@@ -434,6 +512,7 @@ describe('Phase 2 auth, identity rotation, and passport regressions', () => {
     const fixture = createAuthFixture({
       config: { 'auth.jwtAccessExpiry': '2h', 'auth.jwtRefreshExpiry': '2d' },
     });
+    fixture.state.user.passwordHash = TEST_PASSWORD_HASH;
     const before = Date.now();
     const result = await fixture.auth.login(login);
     const claims = decode(result.accessToken);
@@ -455,6 +534,7 @@ describe('Phase 2 auth, identity rotation, and passport regressions', () => {
 
   it('finds salt-version-1 identities after rotation during login, registration, and verification', async () => {
     const fixture = createAuthFixture({ saltVersion: 7, storedSaltVersion: 1 });
+    fixture.state.user.passwordHash = TEST_PASSWORD_HASH;
     const profile = await fixture.passports.getOrCreatePassport(fixture.state.user.id);
     assert.strictEqual(
       fixture.identity.computeCandidateHashes(TEST_DOCUMENT, GovIdType.AADHAAR).length,
@@ -475,7 +555,11 @@ describe('Phase 2 auth, identity rotation, and passport regressions', () => {
   it('stores the current salt version when registering a new identity', async () => {
     const fixture = createAuthFixture({ saltVersion: 7 });
     fixture.state.user.identityRecord = null;
-    await fixture.auth.register({ email: 'new@fixture.test', governmentId: login.governmentId });
+    await fixture.auth.register({
+      email: 'new@fixture.test',
+      password: TEST_PASSWORD,
+      governmentId: login.governmentId,
+    });
     assert.strictEqual(fixture.state.createdIdentities[0]?.saltVersion, 7);
     assert.strictEqual(
       fixture.state.createdIdentities[0]?.idHash,
@@ -489,6 +573,7 @@ describe('Phase 2 auth, identity rotation, and passport regressions', () => {
       fixture.state.user.identityRecord = null;
       const result = await fixture.auth.register({
         email: 'new-role@fixture.test',
+        password: TEST_PASSWORD,
         role,
         ...(role !== UserRole.ATHLETE ? { governmentId: login.governmentId } : {}),
       });
@@ -509,6 +594,7 @@ describe('Phase 2 auth, identity rotation, and passport regressions', () => {
     await assert.rejects(
       fixture.auth.register({
         email: 'admin@fixture.test',
+        password: TEST_PASSWORD,
         role: UserRole.SUPER_ADMIN,
         adminInviteCode: 'wrong-invitation-secret',
       }),
@@ -517,6 +603,7 @@ describe('Phase 2 auth, identity rotation, and passport regressions', () => {
     await assert.rejects(
       fixture.auth.register({
         email: 'admin@fixture.test',
+        password: TEST_PASSWORD,
         role: UserRole.FEDERATION_ADMIN,
         adminInviteCode: invite,
       }),
@@ -526,6 +613,7 @@ describe('Phase 2 auth, identity rotation, and passport regressions', () => {
       (
         await fixture.auth.register({
           email: 'admin@fixture.test',
+          password: TEST_PASSWORD,
           role: UserRole.SUPER_ADMIN,
           adminInviteCode: invite,
         })
@@ -728,14 +816,39 @@ describe('Password authentication, signup without Gov ID, and Legit/Not Legit sc
     );
   });
 
-  it('binds password on first login for legacy accounts without passwordHash', async () => {
-    const fixture = createAuthFixture();
+  it('requires verified contact proof before binding a password on legacy accounts without passwordHash', async () => {
+    const fixture = createAuthFixture({
+      config: {
+        'auth.supabaseUrl': 'https://identity.example.test',
+        'auth.supabasePublishableKey': 'synthetic-key',
+      },
+    });
     assert.strictEqual(fixture.state.user.passwordHash, null);
 
-    // First login should bind the password
+    await assert.rejects(
+      fixture.auth.login({
+        phone: fixture.state.user.phone!,
+        password: 'MyNewPassword123!',
+      }),
+      UnauthorizedException,
+    );
+    assert.strictEqual(fixture.state.user.passwordHash, null);
+
+    mock.method(globalThis, 'fetch', async () =>
+      new Response(
+        JSON.stringify({
+          id: fixture.state.user.id,
+          phone: fixture.state.user.phone!.replace(/^\+/, ''),
+          phone_confirmed_at: '2026-12-17T00:00:00Z',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+
     const firstLogin = await fixture.auth.login({
       phone: fixture.state.user.phone!,
       password: 'MyNewPassword123!',
+      identityAccessToken: 'verified-contact-proof',
     });
     assert.ok(fixture.state.user.passwordHash !== null);
     assert.strictEqual(firstLogin.user.id, fixture.state.user.id);

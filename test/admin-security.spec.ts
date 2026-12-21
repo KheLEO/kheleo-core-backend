@@ -15,7 +15,7 @@ import {
   SCOUT_ID,
   SUPER_ID,
 } from './helpers/security-gti.fixture';
-import { createAuthFixture, TEST_DOCUMENT } from './helpers/auth-passport.fixture';
+import { createAuthFixture, TEST_DOCUMENT, TEST_PASSWORD } from './helpers/auth-passport.fixture';
 import { GovIdType } from '@prisma/client';
 function queue(name: string, paused = false, fail = false): Queue {
   return {
@@ -285,6 +285,7 @@ describe('Prompt 4 administrative boundaries and security evidence', () => {
     await assert.rejects(
       f.auth.register({
         email: 'different@fixture.test',
+        password: TEST_PASSWORD,
         governmentId: { idType: GovIdType.AADHAAR, idNumber: TEST_DOCUMENT },
       }),
     );
@@ -299,6 +300,7 @@ describe('Prompt 4 administrative boundaries and security evidence', () => {
     await assert.rejects(
       revoked.auth.register({
         email: 'different@fixture.test',
+        password: TEST_PASSWORD,
         governmentId: { idType: GovIdType.AADHAAR, idNumber: TEST_DOCUMENT },
       }),
     );

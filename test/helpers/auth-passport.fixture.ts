@@ -20,7 +20,7 @@ import {
   UserRole,
   VerificationStatus,
 } from '@prisma/client';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomUUID, scryptSync } from 'node:crypto';
 import { sign } from 'jsonwebtoken';
 import { PrismaService } from '../../src/infrastructure/database/prisma.service';
 import { RedisService } from '../../src/infrastructure/cache/redis.service';
@@ -43,6 +43,8 @@ import { ResponseTransformInterceptor } from '../../src/common/interceptors/resp
 
 export const TEST_DOCUMENT = '542189012345';
 export const TEST_SECRET = 'fixture-identity-pepper-for-local-jwt';
+export const TEST_PASSWORD = 'FixturePassword123!';
+export const TEST_PASSWORD_HASH = `fixture-salt:${scryptSync(`${TEST_PASSWORD}:${TEST_SECRET}`, 'fixture-salt', 64).toString('hex')}`;
 export const SUPABASE_TEST_SECRET = 'fixture-supabase-shared-jwt-secret';
 export const TEST_USER_ID = 'ccf7fc2d-5984-4356-8bfe-84666b410f66';
 export const TEST_OTHER_ID = 'cdba88df-a7bf-47e8-91b8-d2b6eb6c9987';
@@ -199,6 +201,22 @@ export function createAuthFixture(options: FixtureOptions = {}) {
       }): Promise<TestUser> => {
         assignDefined(state.user, data);
         return state.user;
+      },
+      updateMany: async ({
+        where,
+        data,
+      }: {
+        readonly where: Readonly<Record<string, unknown>>;
+        readonly data: Readonly<Record<string, unknown>>;
+      }): Promise<{ readonly count: number }> => {
+        const matches = Object.entries(where).every(
+          ([key, value]) => state.user[key as keyof TestUser] === value,
+        );
+        if (!matches) {
+          return { count: 0 };
+        }
+        assignDefined(state.user, data);
+        return { count: 1 };
       },
       create: async ({
         data,
