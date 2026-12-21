@@ -7,7 +7,7 @@ import { resolve } from 'node:path';
 import { PGlite } from '@electric-sql/pglite';
 import { postgis } from '@electric-sql/pglite-postgis';
 import { GovIdType, Prisma, SportType } from '@prisma/client';
-import { createAuthFixture } from './helpers/auth-passport.fixture';
+import { createAuthFixture, TEST_PASSWORD } from './helpers/auth-passport.fixture';
 import { ATHLETE_ID, createSecurityFixture } from './helpers/security-gti.fixture';
 import { resolveProfileComponentScores } from '../src/modules/gti/gti-score-reconciliation';
 
@@ -28,6 +28,7 @@ describe('Phase 2 Task 2: GTI Data-Model Baseline & Main Formula Verification', 
 
     const result = await f.auth.register({
       email: 'new-reconciled@fixture.test',
+      password: TEST_PASSWORD,
       governmentId: { idType: GovIdType.AADHAAR, idNumber: '987612345678' },
       profile: {
         dateOfBirth: '2006-05-01',

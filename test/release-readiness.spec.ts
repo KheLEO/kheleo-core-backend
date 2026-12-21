@@ -26,7 +26,7 @@ import { WsEventGateway } from '../src/infrastructure/realtime/ws-event.gateway'
 import { WsAuthGuard } from '../src/infrastructure/realtime/ws-auth.guard';
 import { MatchmakingGateway } from '../src/modules/matchmaking/matchmaking.gateway';
 import { LeaderboardsService } from '../src/modules/leaderboards/leaderboards.service';
-import { createAuthFixture, TEST_DOCUMENT } from './helpers/auth-passport.fixture';
+import { createAuthFixture, TEST_DOCUMENT, TEST_PASSWORD } from './helpers/auth-passport.fixture';
 import { createSecurityFixture, ATHLETE_ID, DRILL_SECRET } from './helpers/security-gti.fixture';
 import {
   DrillSignatureGuard,
@@ -127,6 +127,7 @@ describe('Release contact authority and operational safeguards', () => {
     await assert.rejects(
       f.auth.register({
         email: f.state.user.email!,
+        password: TEST_PASSWORD,
         governmentId: { idType: GovIdType.AADHAAR, idNumber: TEST_DOCUMENT },
       }),
       /administrator reactivation/,

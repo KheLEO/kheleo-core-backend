@@ -31,6 +31,8 @@ import {
   SUPABASE_TEST_SECRET,
   TEST_DOCUMENT,
   TEST_OTHER_ID,
+  TEST_PASSWORD,
+  TEST_PASSWORD_HASH,
   TEST_SECRET,
   TEST_USER_ID,
 } from './helpers/auth-passport.fixture';
@@ -530,7 +532,8 @@ function authenticatedHeaders(
 
 describe('Phase 2 auth and frontend HTTP contracts', () => {
   it('rejects missing or malformed governmentId with HTTP 400 rather than TypeError', async () => {
-    await withAuthApp(async (_fixture, app) => {
+    await withAuthApp(async (fixture, app) => {
+      fixture.state.user.passwordHash = TEST_PASSWORD_HASH;
       for (const governmentId of [
         {},
         [],
@@ -541,7 +544,7 @@ describe('Phase 2 auth and frontend HTTP contracts', () => {
           method: 'POST',
           url: '/api/v1/auth/login',
           headers: authenticatedHeaders(),
-          payload: { phone: '+919000000001', governmentId },
+          payload: { phone: '+919000000001', password: TEST_PASSWORD, governmentId },
         });
         assert.strictEqual(response.statusCode, 400, response.body);
         assert.strictEqual(response.body.includes('TypeError'), false);
@@ -552,7 +555,11 @@ describe('Phase 2 auth and frontend HTTP contracts', () => {
         method: 'POST',
         url: '/api/v1/auth/login',
         headers: authenticatedHeaders(),
-        payload: { phone: '+919000000001', governmentId: { idNumber: TEST_DOCUMENT } },
+        payload: {
+          phone: '+919000000001',
+          password: TEST_PASSWORD,
+          governmentId: { idNumber: TEST_DOCUMENT },
+        },
       });
       assert.strictEqual(validResponse.statusCode, 200, validResponse.body);
     });
@@ -565,6 +572,7 @@ describe('Phase 2 auth and frontend HTTP contracts', () => {
   ] as const) {
     it(`rejects ${state} users on login, refresh, and protected HTTP requests`, async () => {
       await withAuthApp(async (fixture, app) => {
+        fixture.state.user.passwordHash = TEST_PASSWORD_HASH;
         if (state === 'deactivated') fixture.state.user.isActive = false;
         else {
           assert.ok(fixture.state.user.identityRecord);
@@ -576,6 +584,7 @@ describe('Phase 2 auth and frontend HTTP contracts', () => {
           headers: authenticatedHeaders(),
           payload: {
             phone: fixture.state.user.phone,
+            password: TEST_PASSWORD,
             governmentId: { idType: GovIdType.AADHAAR, idNumber: TEST_DOCUMENT },
           },
         });
@@ -599,8 +608,10 @@ describe('Phase 2 auth and frontend HTTP contracts', () => {
 
   it('revalidates login and refresh state even when an idempotency key is reused', async () => {
     await withAuthApp(async (fixture, app) => {
+      fixture.state.user.passwordHash = TEST_PASSWORD_HASH;
       const loginPayload = {
         phone: fixture.state.user.phone,
+        password: TEST_PASSWORD,
         governmentId: { idType: GovIdType.AADHAAR, idNumber: TEST_DOCUMENT },
       };
       const loginKey = randomUUID();

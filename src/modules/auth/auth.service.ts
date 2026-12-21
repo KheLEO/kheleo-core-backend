@@ -33,7 +33,7 @@ import {
   resolveCoordinatesForLocation,
 } from '../../common/constants/india-locations';
 
-import { verifyContactProof } from './contact-proof';
+import { ContactProof, verifyContactProof } from './contact-proof';
 import { verifyGithubProof } from './github-proof';
 import { GithubLinkDto } from './dto/github-link.dto';
 
@@ -114,6 +114,19 @@ export class AuthService {
     return crypto.timingSafeEqual(key, expected);
   }
 
+  private hasMatchingContactProof(
+    proof: ContactProof | undefined,
+    user: { readonly email: string | null; readonly phone: string | null },
+  ): boolean {
+    if (!proof) {
+      return false;
+    }
+    return Boolean(
+      (proof.email && user.email !== null && proof.email === user.email) ||
+        (proof.phone && user.phone !== null && proof.phone === user.phone),
+    );
+  }
+
   /**
    * Registers a new user with optional Government ID verification.
    * Enforces Anti-Account Reset policy: rejects registration if the Government ID is already bound.
@@ -148,8 +161,8 @@ export class AuthService {
       process.env.NODE_ENV === 'production';
     const isNodeEnvProduction = process.env.NODE_ENV === 'production';
     const isTest = appEnv === 'test' || nodeEnv === 'test' || !isNodeEnvProduction;
-    const rawPassword = dto.password ?? (!isProduction && isTest ? 'TestPassword123!' : undefined);
-    if (!rawPassword) {
+    const rawPassword = dto.password;
+    if (!rawPassword || rawPassword.trim().length === 0) {
       throw new BadRequestException('Password is required');
     }
     const passwordHash = await this.hashPassword(rawPassword);
@@ -226,16 +239,44 @@ export class AuthService {
           (dto.email !== undefined && dto.email === existingUser.email);
 
         if (contactMatches) {
+          assertAccountAccess({
+            isActive: existingUser.isActive,
+            identityRecord: { status: existingRecord.status },
+          });
+
+          const proofMatchesUser = this.hasMatchingContactProof(proof, existingUser);
+          const passwordMatches =
+            existingUser.passwordHash !== null
+              ? await this.verifyPassword(rawPassword, existingUser.passwordHash)
+              : false;
+          if (!proofMatchesUser && !passwordMatches) {
+            throw new UnauthorizedException(
+              'Existing sports passport requires password verification or verified contact proof.',
+            );
+          }
+
           const restoredUser = await runSerializableTransaction(
             this.prisma,
             async (transaction) => {
-              const user = await transaction.user.update({
-                where: { id: existingUser.id },
-                data: {
+              const updated = await transaction.user.updateMany({
+                where: {
+                  id: existingUser.id,
                   isActive: true,
-                  ...(existingUser.passwordHash === null ? { passwordHash } : {}),
-                  ...(resolvedName ? { name: resolvedName } : {}),
+                  isRecoveryBlocked: false,
+                  passwordHash: existingUser.passwordHash,
                 },
+                data: {
+                  ...(existingUser.passwordHash === null ? { passwordHash } : {}),
+                  ...(dto.name?.trim() ? { name: dto.name.trim() } : {}),
+                },
+              });
+              if (updated.count !== 1) {
+                throw new ConflictException(
+                  'Account details changed. Please sign in to your existing account.',
+                );
+              }
+              const user = await transaction.user.findUniqueOrThrow({
+                where: { id: existingUser.id },
                 include: { athleteProfile: { select: { id: true } } },
               });
               await transaction.identityVerification.update({
@@ -301,31 +342,60 @@ export class AuthService {
 
     if (existingUser) {
       if (existingUser.passwordHash === null && !isProduction) {
-        // Legacy account recovery / migration: bind password and name
-        const updatedUser = await this.prisma.user.update({
-          where: { id: existingUser.id },
-          data: {
-            passwordHash,
-            name: resolvedName,
-            ...(dto.email && !existingUser.email ? { email: dto.email } : {}),
-            ...(dto.phone && !existingUser.phone ? { phone: dto.phone } : {}),
-          },
-          include: { athleteProfile: { select: { id: true } } },
-        });
+        assertAccountAccess(existingUser);
+        if (existingUser.isRecoveryBlocked) {
+          throw new ForbiddenException('This account requires administrator reactivation');
+        }
+        if (proof && this.hasMatchingContactProof(proof, existingUser)) {
+          // Legacy account recovery / migration: bind password only after verified contact proof
+          const updatedUser = await runSerializableTransaction(
+            this.prisma,
+            async (transaction) => {
+              const updated = await transaction.user.updateMany({
+                where: {
+                  id: existingUser.id,
+                  passwordHash: null,
+                  isActive: true,
+                  isRecoveryBlocked: false,
+                },
+                data: {
+                  passwordHash,
+                  ...(dto.name?.trim()
+                    ? { name: dto.name.trim() }
+                    : !existingUser.name
+                      ? { name: resolvedName }
+                      : {}),
+                  ...(proof.email && !existingUser.email ? { email: proof.email } : {}),
+                  ...(proof.phone && !existingUser.phone ? { phone: proof.phone } : {}),
+                },
+              });
+              if (updated.count !== 1) {
+                throw new ConflictException(
+                  'Account details changed. Please sign in to your existing account.',
+                );
+              }
+              return transaction.user.findUniqueOrThrow({
+                where: { id: existingUser.id },
+                include: { athleteProfile: { select: { id: true } } },
+              });
+            },
+          );
 
-        const isVerified = existingUser.identityRecord?.status === VerificationStatus.VERIFIED;
-        const identityStatus = existingUser.identityRecord?.status ?? VerificationStatus.UNVERIFIED;
+          const isVerified = existingUser.identityRecord?.status === VerificationStatus.VERIFIED;
+          const identityStatus =
+            existingUser.identityRecord?.status ?? VerificationStatus.UNVERIFIED;
 
-        return this.generateAuthResponse(
-          updatedUser.id,
-          updatedUser.role,
-          updatedUser.phone,
-          updatedUser.email,
-          isVerified,
-          updatedUser.athleteProfile?.id ?? null,
-          updatedUser.name,
-          identityStatus,
-        );
+          return this.generateAuthResponse(
+            updatedUser.id,
+            updatedUser.role,
+            updatedUser.phone,
+            updatedUser.email,
+            isVerified,
+            updatedUser.athleteProfile?.id ?? null,
+            updatedUser.name,
+            identityStatus,
+          );
+        }
       }
 
       if (dto.phone && existingUser.phone === dto.phone) {
@@ -446,8 +516,13 @@ export class AuthService {
       throw new UnauthorizedException('Either phone or email must be provided to log in.');
     }
 
-    if (dto.identityAccessToken)
-      await verifyContactProof(this.configService, { ...dto, email: rawEmail, phone: rawPhone });
+    if (!dto.password) {
+      throw new UnauthorizedException('Invalid login credentials.');
+    }
+
+    const proof = dto.identityAccessToken
+      ? await verifyContactProof(this.configService, { ...dto, email: rawEmail, phone: rawPhone })
+      : undefined;
     const user = await this.prisma.user.findFirst({
       where: {
         OR: [
@@ -469,50 +544,64 @@ export class AuthService {
 
     assertAccountAccess(user);
 
+    const password = dto.password;
+    const validateGovernmentId = (): void => {
+      const governmentId =
+        dto.governmentId ??
+        (dto.idNumber
+          ? { idNumber: dto.idNumber, idType: dto.idType ?? GovIdType.AADHAAR }
+          : undefined);
+      if (governmentId) {
+        this.identityService.validateId(governmentId.idNumber, governmentId.idType);
+        if (
+          !user.identityRecord ||
+          !this.identityService
+            .computeCandidateHashes(governmentId.idNumber, governmentId.idType)
+            .includes(user.identityRecord.idHash)
+        )
+          throw new UnauthorizedException('Aadhaar does not match this sports passport.');
+      }
+    };
+
     const isNodeEnvProduction = process.env.NODE_ENV === 'production';
     const productionPassword =
       isNodeEnvProduction ||
       this.configService.get<string>('app.nodeEnv', 'development') === 'production';
-    const password = dto.password ?? (!productionPassword ? 'TestPassword123!' : undefined);
-
-    if (!password) {
-      throw new UnauthorizedException('Invalid login credentials.');
-    }
 
     if (user.passwordHash === null) {
-      if (
-        isNodeEnvProduction ||
-        this.configService.get<string>('app.nodeEnv', 'development') === 'production'
-      )
+      if (productionPassword) {
         throw new UnauthorizedException(
           'This account needs password recovery. Contact the maintainers.',
         );
-      // Legacy account: bind password on first login
+      }
+      if (user.isRecoveryBlocked) {
+        throw new ForbiddenException('This account requires administrator reactivation');
+      }
+      if (!this.hasMatchingContactProof(proof, user)) {
+        throw new UnauthorizedException(
+          'This account needs verified contact proof or administrator password recovery.',
+        );
+      }
+      validateGovernmentId();
+      // Legacy account: bind password only after verified contact proof and Gov-ID check
       const newHash = await this.hashPassword(password);
-      await this.prisma.user.update({
-        where: { id: user.id },
+      const updated = await this.prisma.user.updateMany({
+        where: {
+          id: user.id,
+          passwordHash: null,
+          isActive: true,
+          isRecoveryBlocked: false,
+        },
         data: { passwordHash: newHash },
       });
+      if (updated.count !== 1) {
+        throw new UnauthorizedException('Invalid login credentials.');
+      }
     } else {
       if (!(await this.verifyPassword(password, user.passwordHash))) {
         throw new UnauthorizedException('Invalid login credentials.');
       }
-    }
-
-    const governmentId =
-      dto.governmentId ??
-      (dto.idNumber
-        ? { idNumber: dto.idNumber, idType: dto.idType ?? GovIdType.AADHAAR }
-        : undefined);
-    if (governmentId) {
-      this.identityService.validateId(governmentId.idNumber, governmentId.idType);
-      if (
-        !user.identityRecord ||
-        !this.identityService
-          .computeCandidateHashes(governmentId.idNumber, governmentId.idType)
-          .includes(user.identityRecord.idHash)
-      )
-        throw new UnauthorizedException('Aadhaar does not match this sports passport.');
+      validateGovernmentId();
     }
 
     const identityStatus = user.identityRecord?.status ?? VerificationStatus.UNVERIFIED;
