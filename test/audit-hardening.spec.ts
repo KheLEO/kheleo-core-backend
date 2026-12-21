@@ -215,6 +215,39 @@ describe('Audit hardening regressions', () => {
         ]),
       );
     });
+    it('rejects missing and invalid user subscriptions without joining a room', async () => {
+      const f = await createSecurityFixture();
+      const gateway = new MatchmakingGateway(f.sockets, new RoomAccessService(f.prisma));
+      const client = (sub: string): AuthenticatedSocket =>
+        ({
+          data: { user: { sub } },
+          join: () => assert.fail('unexpected room join'),
+        }) as unknown as AuthenticatedSocket;
+      for (const body of [undefined, null, {}, { userId: '' }, { userId: randomUUID() }]) {
+        await assert.rejects(gateway.handleJoinUser(client(TEST_USER_ID), body), ForbiddenException);
+      }
+      await assert.rejects(
+        gateway.handleJoinUser(client('invalid'), { userId: 'invalid' }),
+        ForbiddenException,
+      );
+    });
+    it('propagates failed matchmaking joins for both authorized rooms', async () => {
+      const f = await createSecurityFixture();
+      const gateway = new MatchmakingGateway(f.sockets, new RoomAccessService(f.prisma));
+      const rooms: string[] = [];
+      const failure = new Error('room adapter unavailable');
+      const client = {
+        id: 'matchmaking-test',
+        data: { user: { sub: TEST_USER_ID, role: UserRole.SUPER_ADMIN } },
+        join: async (room: string) => {
+          rooms.push(room);
+          throw failure;
+        },
+      } as unknown as AuthenticatedSocket;
+      await assert.rejects(gateway.handleJoinUser(client, { userId: TEST_USER_ID }), failure);
+      await assert.rejects(gateway.handleJoinBracket(client, { bracketId: BRACKET_ID }), failure);
+      assert.deepStrictEqual(rooms, [`user:${TEST_USER_ID}`, `bracket:${BRACKET_ID}`]);
+    });
     it('restricts matchmaking bracket subscriptions to the tournament owner', async () => {
       const f = await createSecurityFixture();
       const gateway = new MatchmakingGateway(f.sockets, new RoomAccessService(f.prisma));
