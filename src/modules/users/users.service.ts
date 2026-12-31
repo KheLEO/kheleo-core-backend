@@ -1,7 +1,7 @@
 import { Injectable, NotFoundException, ConflictException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../infrastructure/database/prisma.service';
 import { UpdateUserDto } from './dto/update-user.dto';
-import { UserRole, VerificationStatus } from '@prisma/client';
+import { Prisma, UserRole, VerificationStatus } from '@prisma/client';
 import { runSerializableTransaction } from '../../common/database/serializable-transaction';
 
 import { LeaderboardsService } from '../leaderboards/leaderboards.service';
@@ -97,6 +97,7 @@ export class UsersService {
     if (dto.phone) {
       const existing = await this.prisma.user.findUnique({
         where: { phone: dto.phone },
+        select: { id: true },
       });
       if (existing && existing.id !== id) {
         throw new ConflictException('Phone number is already associated with another account.');
@@ -109,21 +110,41 @@ export class UsersService {
     if (normalizedEmail) {
       const existing = await this.prisma.user.findUnique({
         where: { email: normalizedEmail },
+        select: { id: true },
       });
       if (existing && existing.id !== id) {
         throw new ConflictException('Email is already associated with another account.');
       }
     }
 
-    const updated = await this.prisma.user.update({
-      where: { id },
-      data: {
-        name: dto.name,
-        phone: dto.phone,
-        email: normalizedEmail,
-      },
-      select: userResponseSelect,
-    });
+    let updated;
+    try {
+      updated = await this.prisma.user.update({
+        where: { id },
+        data: {
+          name: dto.name,
+          phone: dto.phone,
+          email: normalizedEmail,
+        },
+        select: userResponseSelect,
+      });
+    } catch (error: unknown) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+        const target = Array.isArray(error.meta?.target)
+          ? error.meta.target.join(',')
+          : String(error.meta?.target ?? '');
+        if (target.includes('phone')) {
+          throw new ConflictException('Phone number is already associated with another account.');
+        }
+        if (target.includes('email')) {
+          throw new ConflictException('Email is already associated with another account.');
+        }
+        throw new ConflictException(
+          'Phone number or email is already associated with another account.',
+        );
+      }
+      throw error;
+    }
     await invalidateAuthAndPassport(this.redis, id);
     // Cached leaderboard pages contain display names.
     if (dto.name !== undefined) await bumpVersion(this.redis, CACHE_KEYS.leaderboardVersion());
@@ -133,7 +154,10 @@ export class UsersService {
   async deactivate(id: string): Promise<UserResponse> {
     await this.findById(id);
     const updated = await runSerializableTransaction(this.prisma, async (transaction) => {
-      const target = await transaction.user.findUnique({ where: { id } });
+      const target = await transaction.user.findUnique({
+        where: { id },
+        select: { role: true, isActive: true },
+      });
       if (
         target?.role === UserRole.SUPER_ADMIN &&
         target.isActive &&
