@@ -47,6 +47,21 @@ export function assertBracketInvariants(
     throw new BadRequestException('maxTeams must be at least 2');
 }
 
+/** A bracket may be narrower than its tournament, but never wider or larger. */
+export function assertBracketFitsTournament(
+  bracket: GtiBounds & { readonly maxTeams: number },
+  tournament: GtiBounds & { readonly maxTeams: number },
+): void {
+  if (bracket.minGti < tournament.minGti || bracket.maxGti > tournament.maxGti)
+    throw new BadRequestException(
+      `Bracket GTI bounds must stay within the tournament bounds ${tournament.minGti}-${tournament.maxGti}`,
+    );
+  if (bracket.maxTeams > tournament.maxTeams)
+    throw new BadRequestException(
+      `Bracket maxTeams cannot exceed the tournament maxTeams (${tournament.maxTeams})`,
+    );
+}
+
 export function assertTournamentInvariants(value: TournamentInvariants): void {
   assertGtiBounds(value);
   if (!Number.isFinite(value.prizePool) || value.prizePool < 0)

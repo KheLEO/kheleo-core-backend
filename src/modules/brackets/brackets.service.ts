@@ -15,13 +15,17 @@ import { RegisterBracketDto } from './dto/register-bracket.dto';
 import { CreateBracketDto } from './dto/create-bracket.dto';
 import { UpdateBracketDto } from './dto/update-bracket.dto';
 import { BracketRegistrationResponseDto } from './dto/bracket-registration-response.dto';
-import { Bracket, Prisma, Registration, RegistrationStatus, Tournament } from '@prisma/client';
+import { Bracket, Prisma, Registration, RegistrationStatus } from '@prisma/client';
 import { runSerializableTransaction } from '../../common/database/serializable-transaction';
 import { CursorPaginationQueryDto } from '../../common/dto/cursor-pagination-query.dto';
 import { PaginatedResponseDto } from '../../common/dto/paginated-response.dto';
 import { AuthenticatedJwtUser } from '../../common/guards/jwt-auth.guard';
 import { loadAthleteScorePolicies } from '../gti/biomechanical-policy';
-import { assertBracketInvariants, assertTournamentOwner } from '../tournaments/tournament-policy';
+import {
+  assertBracketFitsTournament,
+  assertBracketInvariants,
+  assertTournamentOwner,
+} from '../tournaments/tournament-policy';
 import {
   assertCompleteVerifiedProfile,
   assertScoreFitsBracket,
@@ -32,6 +36,29 @@ import {
 } from '../tournaments/participation-policy';
 
 type RosterAthlete = Pick<ParticipationProfile, 'id' | 'userId'>;
+
+const ownedTournamentSelect = {
+  organizerId: true,
+  teamSize: true,
+  prizePool: true,
+  minGti: true,
+  maxGti: true,
+  maxTeams: true,
+} satisfies Prisma.TournamentSelect;
+type OwnedTournament = Prisma.TournamentGetPayload<{ select: typeof ownedTournamentSelect }>;
+
+interface BracketLimits {
+  readonly minGti: number;
+  readonly maxGti: number;
+  readonly maxTeams: number;
+}
+
+/** Score the entry was accepted with: team mean, free-agent team mean, or solo GTI. */
+function readRegisteredGti(metadata: Prisma.JsonValue): number | null {
+  if (typeof metadata !== 'object' || metadata === null || Array.isArray(metadata)) return null;
+  const score = metadata.teamGti ?? metadata.averageGti ?? metadata.verifiedGtiAtRegistration;
+  return typeof score === 'number' ? score : null;
+}
 
 @Injectable()
 export class BracketsService {
@@ -255,28 +282,38 @@ export class BracketsService {
     dto: CreateBracketDto,
     actor: AuthenticatedJwtUser,
   ): Promise<Bracket> {
-    return runSerializableTransaction(this.prisma, async (transaction) => {
-      const tournament = await this.assertOwnership(transaction, tournamentId, actor);
-      assertBracketInvariants({
-        minGti: dto.minGti,
-        maxGti: dto.maxGti,
-        entryFee: dto.entryFee ?? 0,
-        maxTeams: dto.maxTeams ?? 16,
-      });
-      return transaction.bracket.create({
-        data: {
-          tournamentId,
-          config: competitionConfig(dto.config, tournament.teamSize, Number(tournament.prizePool)),
-          name: dto.name,
-          tierName: dto.tierName,
+    const { created, organizerId } = await runSerializableTransaction(
+      this.prisma,
+      async (transaction) => {
+        const tournament = await this.assertOwnership(transaction, tournamentId, actor);
+        const bounds = {
           minGti: dto.minGti,
           maxGti: dto.maxGti,
           entryFee: dto.entryFee ?? 0,
-          maxTeams: dto.maxTeams ?? 16,
-          bracketType: dto.bracketType,
-        },
-      });
-    });
+          // The default must not exceed a tournament that is smaller than 16 teams.
+          maxTeams: dto.maxTeams ?? Math.min(16, tournament.maxTeams),
+        };
+        assertBracketInvariants(bounds);
+        assertBracketFitsTournament(bounds, this.tournamentLimits(tournament));
+        const created = await transaction.bracket.create({
+          data: {
+            tournamentId,
+            config: competitionConfig(
+              dto.config,
+              tournament.teamSize,
+              Number(tournament.prizePool),
+            ),
+            name: dto.name,
+            tierName: dto.tierName,
+            ...bounds,
+            bracketType: dto.bracketType,
+          },
+        });
+        return { created, organizerId: tournament.organizerId };
+      },
+    );
+    await this.invalidateBracketCaches(organizerId);
+    return created;
   }
 
   async updateBracket(
@@ -285,30 +322,74 @@ export class BracketsService {
     dto: UpdateBracketDto,
     actor: AuthenticatedJwtUser,
   ): Promise<Bracket> {
-    return runSerializableTransaction(this.prisma, async (transaction) => {
-      await this.assertOwnership(transaction, tournamentId, actor);
-      const existing = await transaction.bracket.findUnique({ where: { id: bracketId } });
-      if (!existing || existing.tournamentId !== tournamentId)
-        throw new NotFoundException('Bracket does not exist in this tournament');
-      const tournament = await transaction.tournament.findUnique({ where: { id: tournamentId } });
-      if (!tournament) throw new NotFoundException('Tournament not found');
-      const data = {
-        config: competitionConfig(
-          dto.config ?? existing.config,
-          tournament.teamSize,
-          Number(tournament.prizePool),
-        ),
-        name: dto.name ?? existing.name,
-        tierName: dto.tierName ?? existing.tierName,
-        minGti: dto.minGti ?? Number(existing.minGti),
-        maxGti: dto.maxGti ?? Number(existing.maxGti),
-        entryFee: dto.entryFee ?? Number(existing.entryFee),
-        maxTeams: dto.maxTeams ?? existing.maxTeams,
-        bracketType: dto.bracketType ?? existing.bracketType,
-      };
-      assertBracketInvariants(data);
-      return transaction.bracket.update({ where: { id: bracketId }, data });
+    const { updated, organizerId } = await runSerializableTransaction(
+      this.prisma,
+      async (transaction) => {
+        const tournament = await this.assertOwnership(transaction, tournamentId, actor);
+        const existing = await transaction.bracket.findUnique({ where: { id: bracketId } });
+        if (!existing || existing.tournamentId !== tournamentId)
+          throw new NotFoundException('Bracket does not exist in this tournament');
+        const current = {
+          minGti: Number(existing.minGti),
+          maxGti: Number(existing.maxGti),
+          maxTeams: existing.maxTeams,
+        };
+        const data = {
+          config: competitionConfig(
+            dto.config ?? existing.config,
+            tournament.teamSize,
+            Number(tournament.prizePool),
+          ),
+          name: dto.name ?? existing.name,
+          tierName: dto.tierName ?? existing.tierName,
+          minGti: dto.minGti ?? current.minGti,
+          maxGti: dto.maxGti ?? current.maxGti,
+          entryFee: dto.entryFee ?? Number(existing.entryFee),
+          maxTeams: dto.maxTeams ?? current.maxTeams,
+          bracketType: dto.bracketType ?? existing.bracketType,
+        };
+        assertBracketInvariants(data);
+        // Only check limits that change, so older brackets can still be renamed.
+        if (
+          data.minGti !== current.minGti ||
+          data.maxGti !== current.maxGti ||
+          data.maxTeams !== current.maxTeams
+        ) {
+          assertBracketFitsTournament(data, this.tournamentLimits(tournament));
+          await this.assertKeepsConfirmedRegistrations(transaction, bracketId, current, data);
+        }
+        const updated = await transaction.bracket.update({ where: { id: bracketId }, data });
+        return { updated, organizerId: tournament.organizerId };
+      },
+    );
+    await this.invalidateBracketCaches(organizerId);
+    return updated;
+  }
+
+  /** Refuses limits that would leave an already confirmed entry outside the bracket. */
+  private async assertKeepsConfirmedRegistrations(
+    transaction: Prisma.TransactionClient,
+    bracketId: string,
+    current: BracketLimits,
+    next: BracketLimits,
+  ): Promise<void> {
+    const narrowed = next.minGti > current.minGti || next.maxGti < current.maxGti;
+    if (!narrowed && next.maxTeams >= current.maxTeams) return;
+    const confirmed = await transaction.registration.findMany({
+      where: { bracketId, status: RegistrationStatus.CONFIRMED },
+      select: { metadata: true },
     });
+    if (next.maxTeams < current.maxTeams && confirmed.length > next.maxTeams)
+      throw new ConflictException(
+        `maxTeams cannot be lower than the ${confirmed.length} confirmed registrations`,
+      );
+    if (!narrowed) return;
+    const outside = confirmed.some(({ metadata }) => {
+      const score = readRegisteredGti(metadata);
+      return score !== null && (score < next.minGti || score > next.maxGti);
+    });
+    if (outside)
+      throw new ConflictException('GTI bounds would exclude an already confirmed registration');
   }
 
   async deleteBracket(
@@ -327,19 +408,32 @@ export class BracketsService {
         return { deleted, organizerId: tournament.organizerId };
       },
     );
+    await this.invalidateBracketCaches(organizerId);
+    return deleted;
+  }
+
+  private async invalidateBracketCaches(organizerId: string): Promise<void> {
+    await bumpVersion(this.redis, CACHE_KEYS.tournamentsVersion());
     await bumpVersion(this.redis, CACHE_KEYS.organizerVersion(organizerId));
     await bumpVersion(this.redis, CACHE_KEYS.organizerVersion('GLOBAL'));
-    return deleted;
+  }
+
+  private tournamentLimits(tournament: OwnedTournament): BracketLimits {
+    return {
+      minGti: Number(tournament.minGti),
+      maxGti: Number(tournament.maxGti),
+      maxTeams: tournament.maxTeams,
+    };
   }
 
   private async assertOwnership(
     transaction: Prisma.TransactionClient,
     tournamentId: string,
     actor: AuthenticatedJwtUser,
-  ): Promise<Pick<Tournament, 'organizerId' | 'teamSize' | 'prizePool'>> {
+  ): Promise<OwnedTournament> {
     const tournament = await transaction.tournament.findUnique({
       where: { id: tournamentId },
-      select: { organizerId: true, teamSize: true, prizePool: true },
+      select: ownedTournamentSelect,
     });
     if (!tournament) throw new NotFoundException('Tournament not found');
     assertTournamentOwner(tournament.organizerId, actor);
