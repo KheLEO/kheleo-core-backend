@@ -362,5 +362,108 @@ describe('Phase 2 Tasks 4-6: Supavisor Pooling, SQL Query Optimizations & Indexe
       assert.strictEqual(res.data.length, 10);
       assert.strictEqual(res.total, 350);
     });
+
+    it('creates missing FK/filter indexes, drops redundant idempotency index, and serves targeted query plans', async () => {
+      const redundant = await db.query<{ indexname: string }>(
+        "SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idempotency_records_key_expires_at_idx'",
+      );
+      assert.strictEqual(redundant.rows.length, 0);
+
+      const expectedIndexes = [
+        'health_alerts_tournament_id_created_at_idx',
+        'health_alerts_bracket_id_created_at_idx',
+        'health_alerts_match_id_idx',
+        'tournament_vitals_bracket_id_idx',
+        'tournament_vitals_match_id_idx',
+        'tournament_vitals_athlete_id_idx',
+        'matches_umpire_id_idx',
+        'matches_team_b_id_idx',
+        'registrations_team_id_idx',
+        'idempotency_records_key_key',
+        'idempotency_records_expires_at_idx',
+        'athlete_profiles_gti_idx',
+        'scout_alerts_is_acknowledged_gti_score_idx',
+      ];
+      const present = await db.query<{ indexname: string; indisvalid: boolean }>(
+        `SELECT c.relname AS indexname, i.indisvalid
+         FROM pg_index i
+         JOIN pg_class c ON c.oid = i.indexrelid
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = 'public' AND c.relname = ANY($1::text[])`,
+        [expectedIndexes],
+      );
+      assert.deepStrictEqual(
+        present.rows.map((row) => row.indexname).sort(),
+        [...expectedIndexes].sort(),
+      );
+      assert.ok(present.rows.every((row) => row.indisvalid));
+
+      const probeId = randomUUID();
+      const explain = async (sql: string, params: unknown[] = []): Promise<string> =>
+        (await db.query<{ 'QUERY PLAN': string }>(`EXPLAIN ${sql}`, params)).rows
+          .map((row) => row['QUERY PLAN'])
+          .join('\n');
+
+      await db.exec('SET enable_seqscan = off');
+      try {
+        assert.match(
+          await explain(
+            'SELECT id FROM health_alerts WHERE bracket_id = $1 ORDER BY created_at DESC LIMIT 20',
+            [probeId],
+          ),
+          /health_alerts_bracket_id_created_at_idx/,
+        );
+        assert.match(
+          await explain('SELECT id FROM health_alerts WHERE tournament_id = $1 ORDER BY created_at DESC LIMIT 20', [
+            probeId,
+          ]),
+          /health_alerts_tournament_id_created_at_idx/,
+        );
+        assert.match(
+          await explain('SELECT id FROM health_alerts WHERE match_id = $1', [probeId]),
+          /health_alerts_match_id_idx/,
+        );
+        assert.match(
+          await explain('SELECT id FROM tournament_vitals WHERE bracket_id = $1', [probeId]),
+          /tournament_vitals_bracket_id_idx/,
+        );
+        assert.match(
+          await explain('SELECT id FROM tournament_vitals WHERE match_id = $1', [probeId]),
+          /tournament_vitals_match_id_idx/,
+        );
+        assert.match(
+          await explain('SELECT id FROM tournament_vitals WHERE athlete_id = $1', [probeId]),
+          /tournament_vitals_athlete_id_idx/,
+        );
+        assert.match(
+          await explain('SELECT id FROM matches WHERE umpire_id = $1', [probeId]),
+          /matches_umpire_id_idx/,
+        );
+        assert.match(
+          await explain('SELECT id FROM matches WHERE team_b_id = $1', [probeId]),
+          /matches_team_b_id_idx/,
+        );
+        assert.match(
+          await explain('SELECT id FROM registrations WHERE team_id = $1', [probeId]),
+          /registrations_team_id_idx/,
+        );
+        assert.match(
+          await explain('SELECT id FROM idempotency_records WHERE expires_at < now()'),
+          /idempotency_records_expires_at_idx/,
+        );
+        assert.match(
+          await explain('SELECT id FROM athlete_profiles ORDER BY gti DESC LIMIT 20'),
+          /athlete_profiles_gti_idx/,
+        );
+        assert.match(
+          await explain(
+            'SELECT id FROM scout_alerts WHERE is_acknowledged = false ORDER BY gti_score DESC LIMIT 20',
+          ),
+          /scout_alerts_is_acknowledged_gti_score_idx/,
+        );
+      } finally {
+        await db.exec('RESET enable_seqscan');
+      }
+    });
   });
 });
