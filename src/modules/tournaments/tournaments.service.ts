@@ -35,6 +35,9 @@ import {
   haversineDistance,
 } from '../../infrastructure/database/geo-distance';
 
+const FALLBACK_PAGE_SIZE = 200;
+const FALLBACK_MAX_PAGES = 25; // Caps fallback scan at 5,000 rows per request when PostGIS is unavailable.
+
 const nearbyTournamentSelect = {
   id: true,
   name: true,
@@ -144,9 +147,11 @@ export class TournamentsService {
     const point = { lat: query.lat, lng: query.lng };
     const radiusKm = query.radius_km ?? 50;
     const limit = query.limit ?? 20;
+    const now = new Date();
     const box = geographicBoundingBox(point, radiusKm);
     const where: Prisma.TournamentWhereInput = {
       status: TournamentStatus.REGISTRATION_OPEN,
+      registrationDeadline: { gte: now },
       sport: query.sport,
       venueLat: { gte: box.minLat, lte: box.maxLat },
       ...(!box.allLongitudes
@@ -165,6 +170,7 @@ export class TournamentsService {
       if (
         !row ||
         row.status !== TournamentStatus.REGISTRATION_OPEN ||
+        row.registrationDeadline < now ||
         (query.sport && row.sport !== query.sport) ||
         distance > radiusKm
       ) {
@@ -174,15 +180,17 @@ export class TournamentsService {
     }
     const nearest: Array<{ readonly row: NearbyTournamentRecord; readonly distance: number }> = [];
     let scanId: string | undefined;
-    while (true) {
+    let reachedScanCap = false;
+    for (let scannedPages = 0; scannedPages < FALLBACK_MAX_PAGES; scannedPages += 1) {
       const page: NearbyTournamentRecord[] = await this.prisma.tournament.findMany({
         where: { ...where, ...(scanId ? { id: { gt: scanId } } : {}) },
         select: nearbyTournamentSelect,
         orderBy: { id: 'asc' },
-        take: 200,
+        take: FALLBACK_PAGE_SIZE,
       });
       for (const row of page) {
         const distance = haversineDistance(point, row.venueLat, row.venueLng);
+        // Both distances come from haversineDistance for the same query point, so ID breaks exact ties.
         if (
           distance <= radiusKm &&
           (!cursor ||
@@ -196,10 +204,19 @@ export class TournamentsService {
           a.distance - b.distance || (a.row.id < b.row.id ? -1 : a.row.id > b.row.id ? 1 : 0),
       );
       nearest.splice(limit + 1);
-      if (page.length < 200) break;
+      if (page.length < FALLBACK_PAGE_SIZE) break;
+      if (scannedPages === FALLBACK_MAX_PAGES - 1) {
+        reachedScanCap = true;
+        break;
+      }
       const nextId = page.at(-1)!.id;
       if (scanId && nextId <= scanId) throw new Error('Nearby fallback pagination did not advance');
       scanId = nextId;
+    }
+    if (reachedScanCap) {
+      this.logger.warn(
+        `Nearby fallback scan reached ${FALLBACK_MAX_PAGES * FALLBACK_PAGE_SIZE}-row cap; results may be incomplete.`,
+      );
     }
     const data = nearest.slice(0, limit).map(({ row, distance }) => ({
       id: row.id,

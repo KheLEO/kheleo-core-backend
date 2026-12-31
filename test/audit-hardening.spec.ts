@@ -10,6 +10,8 @@ import {
 import { firstValueFrom, of, throwError } from 'rxjs';
 import { IdempotencyInterceptor } from '../src/common/interceptors/idempotency.interceptor';
 import { RedisService } from '../src/infrastructure/cache/redis.service';
+import { PrismaService } from '../src/infrastructure/database/prisma.service';
+import { TournamentsService } from '../src/modules/tournaments/tournaments.service';
 import { NestFastifyApplication } from '@nestjs/platform-fastify';
 import {
   AlertSeverity,
@@ -1822,6 +1824,79 @@ describe('Phase 3 organizer CRUD, transactional eligibility, and spatial regress
     assert.strictEqual(box.allLongitudes, true);
     assert.strictEqual(box.maxLat, 90);
     assert.ok(haversineDistance({ lat: 0, lng: 179.9 }, 0, -179.9) < 25);
+  });
+
+  it('excludes expired REGISTRATION_OPEN tournaments and caps the fallback scan', async () => {
+    const fixture = createCompetitionFixture();
+    fixture.state.tournaments.clear();
+    const activeId = randomUUID();
+    const expiredId = randomUUID();
+    fixture.state.tournaments.set(
+      activeId,
+      makeTournament({
+        id: activeId,
+        venueLat: 0,
+        venueLng: 0.05,
+        registrationDeadline: new Date(Date.now() + 60_000),
+      }),
+    );
+    fixture.state.tournaments.set(
+      expiredId,
+      makeTournament({
+        id: expiredId,
+        venueLat: 0,
+        venueLng: 0,
+        registrationDeadline: new Date(Date.now() - 60_000),
+      }),
+    );
+    const rows = await fixture.services.tournaments.findNearby({
+      lat: 0,
+      lng: 0,
+      radius_km: 50,
+      limit: 20,
+    });
+    assert.deepStrictEqual(
+      rows.data.map((row) => row.id),
+      [activeId],
+    );
+    await assert.rejects(
+      fixture.services.tournaments.findNearby({
+        lat: 0,
+        lng: 0,
+        radius_km: 50,
+        limit: 20,
+        cursor: expiredId,
+      }),
+      BadRequestException,
+    );
+
+    let findManyCalls = 0;
+    const boundedPrisma = {
+      tournament: {
+        findMany: async () => {
+          const batchIndex = findManyCalls;
+          findManyCalls += 1;
+          return Array.from({ length: 200 }, (_, offset) => {
+            const seq = batchIndex * 200 + offset;
+            return makeTournament({
+              id: `00000000-0000-4000-8000-${seq.toString(16).padStart(12, '0')}`,
+              venueLat: 0,
+              venueLng: 0,
+            });
+          });
+        },
+      },
+    } as unknown as PrismaService;
+    const boundedService = new TournamentsService(boundedPrisma, fixture.spatial);
+    const capped = await boundedService.findNearby({
+      lat: 0,
+      lng: 0,
+      radius_km: 50,
+      limit: 5,
+    });
+    assert.strictEqual(findManyCalls, 25);
+    assert.strictEqual(capped.data.length, 5);
+    assert.strictEqual(capped.has_more, true);
   });
 });
 

@@ -517,6 +517,84 @@ describe('PostGIS baseline migration', () => {
     );
   });
 
+  it('excludes expired REGISTRATION_OPEN tournaments and keeps geography GiST index plans in nearby search', async () => {
+    const activeId = await createTournament(12.9716, 77.5946);
+    const expiredId = await createTournament(12.9716, 77.5946);
+    await database.query(
+      "UPDATE tournaments SET registration_deadline = now() - interval '1 minute' WHERE id = $1",
+      [expiredId],
+    );
+    const capturedQueries: Prisma.Sql[] = [];
+    const prisma = {
+      $queryRaw: async (query: Prisma.Sql): Promise<unknown> => {
+        capturedQueries.push(query);
+        return (await database.query(query.text, query.values)).rows;
+      },
+    };
+    const repository = new PostgisSpatialRepository(prisma as unknown as PrismaService);
+    const results = await repository.findTournamentsWithinRadius(
+      { lat: 12.9716, lng: 77.5946 },
+      5,
+      SportType.CRICKET,
+    );
+    assert.ok(results.data.some((row) => row.id === activeId));
+    assert.ok(!results.data.some((row) => row.id === expiredId));
+    assert.equal(capturedQueries.length, 1);
+
+    const afterLast = await repository.findTournamentsWithinRadius(
+      { lat: 12.9716, lng: 77.5946 },
+      5,
+      SportType.CRICKET,
+      10,
+      activeId,
+    );
+    assert.deepEqual(afterLast, { data: [], next_cursor: null, has_more: false });
+
+    await assert.rejects(
+      repository.findTournamentsWithinRadius(
+        { lat: 12.9716, lng: 77.5946 },
+        5,
+        SportType.CRICKET,
+        10,
+        expiredId,
+      ),
+      /Cursor tournament is not in the current nearby search/,
+    );
+    assert.equal(capturedQueries.length, 3);
+
+    const planQuery = await repository.findTournamentsWithinRadius(
+      { lat: 12.9716, lng: 77.5946 },
+      5,
+    );
+    assert.ok(planQuery.data.some((row) => row.id === activeId));
+    assert.ok(!planQuery.data.some((row) => row.id === expiredId));
+    const planCursorQuery = await repository.findTournamentsWithinRadius(
+      { lat: 12.9716, lng: 77.5946 },
+      5,
+      undefined,
+      10,
+      activeId,
+    );
+    assert.deepEqual(planCursorQuery, { data: [], next_cursor: null, has_more: false });
+    assert.equal(capturedQueries.length, 5);
+
+    await database.exec('SET enable_seqscan = off');
+    try {
+      for (const captured of capturedQueries.slice(3)) {
+        const plan = await database.query<{ readonly 'QUERY PLAN': string }>(
+          `EXPLAIN ${captured.text}`,
+          captured.values,
+        );
+        assert.match(
+          plan.rows.map((row) => row['QUERY PLAN']).join('\n'),
+          /idx_tournaments_location_geography_gist/,
+        );
+      }
+    } finally {
+      await database.exec('RESET enable_seqscan');
+    }
+  });
+
   it('keeps MATCHED intact when a conditional leave runs after a committed worker update', async () => {
     const userId = await createUser();
     const tournamentId = await createTournament(10, 10);
