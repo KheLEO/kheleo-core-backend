@@ -222,6 +222,7 @@ model AthleteProfile {
   freeAgentEntries FreeAgentPool[]
 
   @@index([currentGti(sort: Desc)])
+  @@index([gti(sort: Desc)])
   @@index([primarySport, currentGti(sort: Desc)])
   @@index([district, state])
   @@index([tierClassification, currentGti(sort: Desc)])
@@ -337,6 +338,7 @@ model Registration {
   @@unique([bracketId, userId])
   @@index([bracketId, status])
   @@index([userId])
+  @@index([teamId])
   @@map("registrations")
 }
 
@@ -459,6 +461,8 @@ model Match {
 
   @@index([bracketId, status])
   @@index([teamAId, teamBId])
+  @@index([teamBId])
+  @@index([umpireId])
   @@map("matches")
 }
 
@@ -513,6 +517,9 @@ model HealthAlert {
 
   @@index([athleteId, createdAt(sort: Desc)])
   @@index([severity, matchPaused])
+  @@index([tournamentId, createdAt(sort: Desc)])
+  @@index([bracketId, createdAt(sort: Desc)])
+  @@index([matchId])
   @@map("health_alerts")
 }
 
@@ -529,6 +536,7 @@ model ScoutAlert {
 
   @@index([athleteId, isAcknowledged])
   @@index([sport, district])
+  @@index([isAcknowledged, gtiScore(sort: Desc)])
   @@map("scout_alerts")
 }
 
@@ -581,7 +589,7 @@ model IdempotencyRecord {
 
   user User? @relation(fields: [userId], references: [id], onDelete: Cascade)
 
-  @@index([key, expiresAt])
+  @@index([expiresAt])
   @@map("idempotency_records")
 }
 
@@ -712,5 +720,8 @@ model TournamentVital {
 
   @@unique([tournamentId, athleteId])
   @@index([tournamentId, severity])
+  @@index([bracketId])
+  @@index([matchId])
+  @@index([athleteId])
   @@map("tournament_vitals")
 }
