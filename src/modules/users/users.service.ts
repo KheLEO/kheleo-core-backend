@@ -103,9 +103,12 @@ export class UsersService {
       }
     }
 
-    if (dto.email) {
+    const normalizedEmail =
+      dto.email !== undefined ? dto.email.trim().toLowerCase() || undefined : undefined;
+
+    if (normalizedEmail) {
       const existing = await this.prisma.user.findUnique({
-        where: { email: dto.email },
+        where: { email: normalizedEmail },
       });
       if (existing && existing.id !== id) {
         throw new ConflictException('Email is already associated with another account.');
@@ -117,7 +120,7 @@ export class UsersService {
       data: {
         name: dto.name,
         phone: dto.phone,
-        email: dto.email,
+        email: normalizedEmail,
       },
       select: userResponseSelect,
     });

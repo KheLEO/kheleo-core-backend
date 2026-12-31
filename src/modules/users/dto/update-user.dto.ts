@@ -23,6 +23,9 @@ export class UpdateUserDto {
 
   @ApiPropertyOptional({ example: 'athlete@kheleo.com' })
   @IsOptional()
+  @Transform(({ value }: TransformFnParams): unknown =>
+    typeof value === 'string' ? value.trim().toLowerCase() : value,
+  )
   @IsEmail()
   readonly email?: string;
 }
