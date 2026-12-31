@@ -378,6 +378,7 @@ export class PassportService {
     }
     const profile = await this.prisma.athleteProfile.findUnique({
       where: { userId },
+      select: { id: true, primarySport: true, secondarySports: true },
     });
 
     if (!profile) {

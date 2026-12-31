@@ -152,7 +152,10 @@ export class IdentityService {
     idType: GovIdType = GovIdType.AADHAAR,
   ): Promise<IdentityVerification> {
     this.validateId(idNumber, idType);
-    const user = await this.prisma.user.findUnique({ where: { id: userId } });
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true, role: true, isActive: true, phone: true, email: true },
+    });
     if (!user) {
       throw new NotFoundException(`User with ID ${userId} does not exist.`);
     }
