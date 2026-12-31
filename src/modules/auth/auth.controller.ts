@@ -105,7 +105,8 @@ export class AuthController {
 
   @Post(['verify-government-id', 'verify-gov-id'])
   @HttpCode(HttpStatus.OK)
-  @UseGuards(JwtAuthGuard)
+  @UseGuards(JwtAuthGuard, RateLimitGuard)
+  @RateLimit({ keyPrefix: 'auth:verify-gov-id', limit: 10, windowSeconds: 60, alwaysEnforce: true })
   @UseInterceptors(IdempotencyInterceptor)
   @ApiBearerAuth()
   @ApiOperation({

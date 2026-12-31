@@ -86,12 +86,25 @@ export class AuthService {
     );
   }
 
+  private getIdentityPepper(): string {
+    const configuredPepper =
+      this.configService.get<string>('auth.identityPepper')?.trim() ||
+      process.env.IDENTITY_PEPPER?.trim();
+    if (configuredPepper) {
+      return configuredPepper;
+    }
+    const isProduction =
+      this.configService.get<string>('app.nodeEnv', 'development') === 'production' ||
+      process.env.NODE_ENV === 'production';
+    if (isProduction) {
+      throw new Error('IDENTITY_PEPPER must be configured in production.');
+    }
+    return 'local-development-identity-pepper';
+  }
+
   private async hashPassword(password: string): Promise<string> {
     const salt = crypto.randomBytes(16).toString('hex');
-    const pepper =
-      this.configService.get<string>('auth.identityPepper') ||
-      process.env.IDENTITY_PEPPER ||
-      'local-development-identity-pepper';
+    const pepper = this.getIdentityPepper();
     const key = (await scryptAsync(password + ':' + pepper, salt, 64)) as Buffer;
     return `${salt}:${key.toString('hex')}`;
   }
@@ -102,10 +115,7 @@ export class AuthService {
       return false;
     }
     const [salt, hashHex] = parts;
-    const pepper =
-      this.configService.get<string>('auth.identityPepper') ||
-      process.env.IDENTITY_PEPPER ||
-      'local-development-identity-pepper';
+    const pepper = this.getIdentityPepper();
     const key = (await scryptAsync(password + ':' + pepper, salt, 64)) as Buffer;
     const expected = Buffer.from(hashHex, 'hex');
     if (key.length !== expected.length) {
@@ -132,7 +142,8 @@ export class AuthService {
    * Enforces Anti-Account Reset policy: rejects registration if the Government ID is already bound.
    */
   async register(dto: RegisterDto): Promise<AuthResponseDto> {
-    if (!dto.phone && !dto.email) {
+    const normalizedEmail = dto.email?.trim().toLowerCase() || undefined;
+    if (!dto.phone && !normalizedEmail) {
       throw new ConflictException('Either phone number or email address is required.');
     }
 
@@ -188,7 +199,7 @@ export class AuthService {
     )
       throw new BadRequestException('dateOfBirth must be a valid past date');
     const proof = dto.identityAccessToken
-      ? await verifyContactProof(this.configService, dto)
+      ? await verifyContactProof(this.configService, { ...dto, email: normalizedEmail })
       : undefined;
     const production =
       this.configService.get<string>('app.nodeEnv', 'development') === 'production';
@@ -234,7 +245,8 @@ export class AuthService {
           throw new ForbiddenException('This account requires administrator reactivation');
         const contactMatches =
           (dto.phone !== undefined && dto.phone === existingUser.phone) ||
-          (dto.email !== undefined && dto.email === existingUser.email);
+          (normalizedEmail !== undefined &&
+            normalizedEmail === existingUser.email?.toLowerCase());
 
         if (contactMatches) {
           assertAccountAccess({
@@ -329,7 +341,7 @@ export class AuthService {
       where: {
         OR: [
           ...(dto.phone ? [{ phone: dto.phone }] : []),
-          ...(dto.email ? [{ email: dto.email }] : []),
+          ...(normalizedEmail ? [{ email: normalizedEmail }] : []),
         ],
       },
       include: {
@@ -395,7 +407,7 @@ export class AuthService {
       if (dto.phone && existingUser.phone === dto.phone) {
         throw new ConflictException('A user account with this phone number already exists.');
       }
-      if (dto.email && existingUser.email === dto.email) {
+      if (normalizedEmail && existingUser.email?.toLowerCase() === normalizedEmail) {
         throw new ConflictException('A user account with this email address already exists.');
       }
       throw new ConflictException('A user account with these credentials already exists.');
@@ -409,7 +421,7 @@ export class AuthService {
           name: resolvedName,
           passwordHash,
           phone: dto.phone,
-          email: dto.email,
+          email: normalizedEmail,
           role,
           isActive: true,
         },
@@ -498,7 +510,7 @@ export class AuthService {
   async login(dto: LoginDto): Promise<AuthResponseDto> {
     const identifier = dto.identifier?.trim();
     const rawEmail =
-      dto.email?.trim() ??
+      dto.email?.trim().toLowerCase() ||
       (identifier && identifier.includes('@') ? identifier.toLowerCase() : undefined);
     const rawPhone =
       dto.phone?.trim() ?? (identifier && !identifier.includes('@') ? identifier : undefined);
